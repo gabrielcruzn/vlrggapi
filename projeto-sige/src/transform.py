@@ -1,0 +1,568 @@
+"""Prepara scrims e calcula indicadores para análise competitiva."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterable
+from datetime import date, datetime
+from pathlib import Path
+
+import pandas as pd
+from sqlalchemy import create_engine
+from sqlalchemy.engine import URL
+
+CAMINHO_BANCO_PADRAO = (
+    Path(__file__).resolve().parents[1] / "data" / "processed" / "sige.sqlite"
+)
+
+COLUNAS_SCRIM = (
+    "id_scrim",
+    "data_hora",
+    "adversario",
+    "mapa",
+    "placar_nosso",
+    "placar_adv",
+    "lado_inicial",
+    "agentes",
+)
+
+
+def _validar_colunas(
+    df: pd.DataFrame,
+    colunas: Iterable[str],
+    nome: str,
+) -> None:
+    faltantes = [coluna for coluna in colunas if coluna not in df.columns]
+    if faltantes:
+        raise ValueError(
+            f"Colunas ausentes em {nome}: {', '.join(faltantes)}"
+        )
+
+
+def _chave_texto(valor: object) -> str | None:
+    if pd.isna(valor):
+        return None
+    return " ".join(str(valor).strip().casefold().split())
+
+
+def _mapa_apelidos(apelidos: pd.DataFrame | None) -> dict[str, str]:
+    if apelidos is None:
+        return {}
+    _validar_colunas(apelidos, ("apelido", "nome_padronizado"), "apelidos")
+
+    resultado: dict[str, str] = {}
+    for apelido, nome in apelidos[["apelido", "nome_padronizado"]].itertuples(
+        index=False, name=None
+    ):
+        chave = _chave_texto(apelido)
+        if chave is None or pd.isna(nome) or not str(nome).strip():
+            continue
+        nome_padronizado = str(nome).strip()
+        if chave in resultado and resultado[chave] != nome_padronizado:
+            raise ValueError(f"O apelido '{apelido}' aponta para mais de uma equipe.")
+        resultado[chave] = nome_padronizado
+    return resultado
+
+
+def _validar_placar(nosso: object, adversario: object) -> tuple[bool, str | None]:
+    if pd.isna(nosso) or pd.isna(adversario):
+        return False, "placar ausente ou não numérico"
+
+    nosso_numero = float(nosso)
+    adversario_numero = float(adversario)
+    if (
+        nosso_numero < 0
+        or adversario_numero < 0
+        or not nosso_numero.is_integer()
+        or not adversario_numero.is_integer()
+    ):
+        return False, "placar negativo ou não inteiro"
+    if nosso_numero == adversario_numero:
+        return False, "empate não é placar final válido"
+
+    vencedor = max(nosso_numero, adversario_numero)
+    perdedor = min(nosso_numero, adversario_numero)
+    if vencedor < 13:
+        return False, "vencedor não chegou a 13 rounds"
+    if vencedor == 13 and perdedor > 11:
+        return False, "placar de 13 rounds não pode terminar em 12"
+    if vencedor > 13 and vencedor - perdedor != 2:
+        return False, "prorrogação exige diferença de 2 rounds"
+    return True, None
+
+
+def preparar_scrims(
+    df_scrims: pd.DataFrame,
+    apelidos: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    """Marca placares inválidos e duplicatas sem alterar o DataFrame recebido."""
+    _validar_colunas(df_scrims, COLUNAS_SCRIM, "scrims")
+    scrims = df_scrims.copy()
+
+    if scrims["id_scrim"].isna().any() or scrims["id_scrim"].astype(str).str.strip().eq("").any():
+        raise ValueError("Todo scrim precisa ter um id_scrim.")
+    scrims["id_scrim"] = scrims["id_scrim"].astype(str).str.strip()
+
+    datas = pd.to_datetime(
+        scrims["data_hora"],
+        format="mixed",
+        errors="coerce",
+        utc=True,
+    )
+    if datas.isna().any():
+        raise ValueError("data_hora contém valor ausente ou inválido.")
+    scrims["data_hora"] = datas.dt.tz_convert(None)
+
+    scrims["placar_nosso"] = pd.to_numeric(
+        scrims["placar_nosso"], errors="coerce"
+    )
+    scrims["placar_adv"] = pd.to_numeric(scrims["placar_adv"], errors="coerce")
+    validacoes = [
+        _validar_placar(nosso, adversario)
+        for nosso, adversario in zip(
+            scrims["placar_nosso"], scrims["placar_adv"]
+        )
+    ]
+    scrims["placar_valido"] = [validade for validade, _ in validacoes]
+    scrims["motivo_placar"] = [motivo for _, motivo in validacoes]
+    scrims["vitoria"] = (
+        scrims["placar_valido"]
+        & (scrims["placar_nosso"] > scrims["placar_adv"])
+    )
+    scrims["saldo_rounds"] = scrims["placar_nosso"] - scrims["placar_adv"]
+
+    mapa = _mapa_apelidos(apelidos)
+
+    def padronizar_adversario(valor: object) -> object:
+        chave = _chave_texto(valor)
+        if chave is None:
+            return pd.NA
+        return mapa.get(chave, str(valor).strip())
+
+    scrims["adversario_padronizado"] = scrims["adversario"].apply(
+        padronizar_adversario
+    )
+    chaves_duplicata = scrims.assign(
+        _data=scrims["data_hora"].dt.normalize()
+    )
+    scrims["duplicado"] = chaves_duplicata.duplicated(
+        subset=[
+            "_data",
+            "adversario_padronizado",
+            "mapa",
+            "placar_nosso",
+            "placar_adv",
+        ],
+        keep="first",
+    )
+    return scrims
+
+
+def obter_origens(
+    df_scrims: pd.DataFrame,
+    ids_origem: object,
+) -> pd.DataFrame:
+    """Retorna as linhas originais identificadas por ids_origem."""
+    _validar_colunas(df_scrims, ("id_scrim",), "scrims")
+    if ids_origem is None:
+        return df_scrims.iloc[0:0].copy()
+    if isinstance(ids_origem, str):
+        ids = {ids_origem}
+    elif isinstance(ids_origem, Iterable):
+        ids = {str(valor) for valor in ids_origem}
+    else:
+        ids = {str(ids_origem)}
+    return df_scrims[df_scrims["id_scrim"].astype(str).isin(ids)].copy()
+
+
+def _validos(
+    df_scrims: pd.DataFrame,
+    apelidos: pd.DataFrame | None,
+) -> pd.DataFrame:
+    scrims = preparar_scrims(df_scrims, apelidos)
+    return scrims.loc[scrims["placar_valido"] & ~scrims["duplicado"]].copy()
+
+
+def _parametros_periodo(
+    periodo_dias: int,
+    minimo_amostra: int,
+    data_fim: str | date | datetime | pd.Timestamp | None,
+) -> tuple[pd.Timestamp, pd.Timestamp]:
+    if periodo_dias < 1:
+        raise ValueError("periodo_dias precisa ser maior que zero.")
+    if minimo_amostra < 1:
+        raise ValueError("minimo_amostra precisa ser maior que zero.")
+
+    fim = pd.Timestamp.now() if data_fim is None else pd.Timestamp(data_fim)
+    if pd.isna(fim):
+        raise ValueError("data_fim precisa ser uma data válida.")
+    if fim.tzinfo is not None:
+        fim = fim.tz_convert("UTC").tz_localize(None)
+    return fim - pd.Timedelta(days=periodo_dias), fim
+
+
+def _dentro_do_periodo(
+    scrims: pd.DataFrame,
+    inicio: pd.Timestamp,
+    fim: pd.Timestamp,
+    fim_exclusivo: bool = False,
+) -> pd.DataFrame:
+    mascara = scrims["data_hora"] >= inicio
+    if fim_exclusivo:
+        mascara &= scrims["data_hora"] < fim
+    else:
+        mascara &= scrims["data_hora"] <= fim
+    return scrims.loc[mascara].copy()
+
+
+def _status_amostra(quantidade: int, minimo_amostra: int) -> str:
+    if quantidade < minimo_amostra:
+        return "amostra insuficiente"
+    return "suficiente"
+
+
+def _ids(grupo: pd.DataFrame) -> list[str]:
+    return grupo["id_scrim"].astype(str).tolist()
+
+
+def _taxa_vitorias(grupo: pd.DataFrame) -> float:
+    if grupo.empty:
+        return float("nan")
+    return float(grupo["vitoria"].mean() * 100)
+
+
+# I01: aproveitamento por mapa, lado inicial e adversário no período.
+def calcular_i01_aproveitamento_por_mapa(
+    df_scrims: pd.DataFrame,
+    periodo_dias: int = 30,
+    minimo_amostra: int = 5,
+    data_fim: str | date | datetime | pd.Timestamp | None = None,
+    apelidos: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    inicio, fim = _parametros_periodo(periodo_dias, minimo_amostra, data_fim)
+    periodo = _dentro_do_periodo(_validos(df_scrims, apelidos), inicio, fim)
+    colunas = [
+        "mapa",
+        "lado_inicial",
+        "adversario",
+        "periodo_inicio",
+        "periodo_fim",
+        "scrims",
+        "vitorias",
+        "aproveitamento_pct",
+        "status_amostra",
+        "ids_origem",
+    ]
+    linhas = []
+    for (mapa, lado, adversario), grupo in periodo.groupby(
+        ["mapa", "lado_inicial", "adversario_padronizado"],
+        dropna=False,
+        sort=False,
+    ):
+        linhas.append(
+            {
+                "mapa": mapa,
+                "lado_inicial": lado,
+                "adversario": adversario,
+                "periodo_inicio": inicio,
+                "periodo_fim": fim,
+                "scrims": len(grupo),
+                "vitorias": int(grupo["vitoria"].sum()),
+                "aproveitamento_pct": _taxa_vitorias(grupo),
+                "status_amostra": _status_amostra(len(grupo), minimo_amostra),
+                "ids_origem": _ids(grupo),
+            }
+        )
+    return pd.DataFrame(linhas, columns=colunas)
+
+
+# I02: saldo médio de rounds por mapa no período.
+def calcular_i02_saldo_medio_rounds(
+    df_scrims: pd.DataFrame,
+    periodo_dias: int = 30,
+    minimo_amostra: int = 5,
+    data_fim: str | date | datetime | pd.Timestamp | None = None,
+    apelidos: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    inicio, fim = _parametros_periodo(periodo_dias, minimo_amostra, data_fim)
+    periodo = _dentro_do_periodo(_validos(df_scrims, apelidos), inicio, fim)
+    colunas = [
+        "mapa",
+        "periodo_inicio",
+        "periodo_fim",
+        "scrims",
+        "saldo_medio_rounds",
+        "status_amostra",
+        "ids_origem",
+    ]
+    linhas = []
+    for mapa, grupo in periodo.groupby("mapa", dropna=False, sort=False):
+        linhas.append(
+            {
+                "mapa": mapa,
+                "periodo_inicio": inicio,
+                "periodo_fim": fim,
+                "scrims": len(grupo),
+                "saldo_medio_rounds": float(grupo["saldo_rounds"].mean()),
+                "status_amostra": _status_amostra(len(grupo), minimo_amostra),
+                "ids_origem": _ids(grupo),
+            }
+        )
+    return pd.DataFrame(linhas, columns=colunas)
+
+
+def _separar_agentes(valor: object) -> list[str]:
+    if isinstance(valor, (list, tuple, set)):
+        partes = valor
+    elif pd.isna(valor):
+        return []
+    else:
+        partes = str(valor).split(";")
+    return list(dict.fromkeys(str(parte).strip() for parte in partes if str(parte).strip()))
+
+
+# I04: aproveitamento por agente e mapa no período.
+def calcular_i04_aproveitamento_por_agente(
+    df_scrims: pd.DataFrame,
+    periodo_dias: int = 30,
+    minimo_amostra: int = 5,
+    data_fim: str | date | datetime | pd.Timestamp | None = None,
+    apelidos: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    inicio, fim = _parametros_periodo(periodo_dias, minimo_amostra, data_fim)
+    periodo = _dentro_do_periodo(_validos(df_scrims, apelidos), inicio, fim)
+    linhas_agentes = []
+    for _, scrim in periodo.iterrows():
+        for agente in _separar_agentes(scrim["agentes"]):
+            linhas_agentes.append(
+                {
+                    "id_scrim": scrim["id_scrim"],
+                    "agente": agente,
+                    "mapa": scrim["mapa"],
+                    "vitoria": bool(scrim["vitoria"]),
+                }
+            )
+    por_agente = pd.DataFrame(
+        linhas_agentes,
+        columns=["id_scrim", "agente", "mapa", "vitoria"],
+    )
+    colunas = [
+        "agente",
+        "mapa",
+        "periodo_inicio",
+        "periodo_fim",
+        "scrims",
+        "vitorias",
+        "aproveitamento_pct",
+        "status_amostra",
+        "ids_origem",
+    ]
+    linhas = []
+    for (agente, mapa), grupo in por_agente.groupby(
+        ["agente", "mapa"], dropna=False, sort=False
+    ):
+        linhas.append(
+            {
+                "agente": agente,
+                "mapa": mapa,
+                "periodo_inicio": inicio,
+                "periodo_fim": fim,
+                "scrims": len(grupo),
+                "vitorias": int(grupo["vitoria"].sum()),
+                "aproveitamento_pct": _taxa_vitorias(grupo),
+                "status_amostra": _status_amostra(len(grupo), minimo_amostra),
+                "ids_origem": grupo["id_scrim"].astype(str).tolist(),
+            }
+        )
+    return pd.DataFrame(linhas, columns=colunas)
+
+
+# I05: sequência consecutiva mais recente dentro do período selecionado.
+def calcular_i05_sequencia_atual(
+    df_scrims: pd.DataFrame,
+    periodo_dias: int = 30,
+    minimo_amostra: int = 5,
+    data_fim: str | date | datetime | pd.Timestamp | None = None,
+    apelidos: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    inicio, fim = _parametros_periodo(periodo_dias, minimo_amostra, data_fim)
+    periodo = _dentro_do_periodo(_validos(df_scrims, apelidos), inicio, fim)
+    ordenado = periodo.sort_values("data_hora", kind="mergesort")
+    ids_sequencia: list[str] = []
+    sequencia = 0
+    resultado_mais_recente: str | None = None
+
+    if not ordenado.empty:
+        vitoria_recente = bool(ordenado.iloc[-1]["vitoria"])
+        resultado_mais_recente = "vitória" if vitoria_recente else "derrota"
+        for _, scrim in ordenado.iloc[::-1].iterrows():
+            if bool(scrim["vitoria"]) != vitoria_recente:
+                break
+            ids_sequencia.append(str(scrim["id_scrim"]))
+        sequencia = len(ids_sequencia) if vitoria_recente else -len(ids_sequencia)
+
+    return pd.DataFrame(
+        [
+            {
+                "periodo_inicio": inicio,
+                "periodo_fim": fim,
+                "scrims_periodo": len(periodo),
+                "resultado_mais_recente": resultado_mais_recente,
+                "sequencia_atual": sequencia,
+                "status_amostra": _status_amostra(len(periodo), minimo_amostra),
+                "ids_origem": ids_sequencia,
+            }
+        ]
+    )
+
+
+# I06: diferença, em pontos percentuais, entre os dois períodos consecutivos.
+def calcular_i06_variacao_aproveitamento(
+    df_scrims: pd.DataFrame,
+    periodo_dias: int = 30,
+    minimo_amostra: int = 5,
+    data_fim: str | date | datetime | pd.Timestamp | None = None,
+    apelidos: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    inicio_atual, fim_atual = _parametros_periodo(
+        periodo_dias, minimo_amostra, data_fim
+    )
+    validos = _validos(df_scrims, apelidos)
+    inicio_anterior = inicio_atual - pd.Timedelta(days=periodo_dias)
+    atual = _dentro_do_periodo(validos, inicio_atual, fim_atual)
+    anterior = _dentro_do_periodo(
+        validos,
+        inicio_anterior,
+        inicio_atual,
+        fim_exclusivo=True,
+    )
+    taxa_atual = _taxa_vitorias(atual)
+    taxa_anterior = _taxa_vitorias(anterior)
+    variacao = (
+        taxa_atual - taxa_anterior
+        if not pd.isna(taxa_atual) and not pd.isna(taxa_anterior)
+        else float("nan")
+    )
+    suficiente = (
+        len(atual) >= minimo_amostra and len(anterior) >= minimo_amostra
+    )
+    return pd.DataFrame(
+        [
+            {
+                "periodo_atual_inicio": inicio_atual,
+                "periodo_atual_fim": fim_atual,
+                "periodo_anterior_inicio": inicio_anterior,
+                "periodo_anterior_fim": inicio_atual,
+                "scrims_atual": len(atual),
+                "scrims_anterior": len(anterior),
+                "aproveitamento_atual_pct": taxa_atual,
+                "aproveitamento_anterior_pct": taxa_anterior,
+                "variacao_pp": variacao,
+                "status_amostra": (
+                    "suficiente" if suficiente else "amostra insuficiente"
+                ),
+                "ids_origem_atual": _ids(atual),
+                "ids_origem_anterior": _ids(anterior),
+                "ids_origem": _ids(atual) + _ids(anterior),
+            }
+        ]
+    )
+
+
+# I10: participação de cada mapa no total de scrims do período.
+def calcular_i10_cobertura_treino(
+    df_scrims: pd.DataFrame,
+    periodo_dias: int = 30,
+    minimo_amostra: int = 5,
+    data_fim: str | date | datetime | pd.Timestamp | None = None,
+    apelidos: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    inicio, fim = _parametros_periodo(periodo_dias, minimo_amostra, data_fim)
+    periodo = _dentro_do_periodo(_validos(df_scrims, apelidos), inicio, fim)
+    colunas = [
+        "mapa",
+        "periodo_inicio",
+        "periodo_fim",
+        "scrims_mapa",
+        "scrims_total",
+        "cobertura_pct",
+        "status_amostra",
+        "ids_mapa",
+        "ids_origem",
+    ]
+    if periodo.empty:
+        return pd.DataFrame(columns=colunas)
+
+    total = len(periodo)
+    ids_periodo = _ids(periodo)
+    linhas = []
+    for mapa, grupo in periodo.groupby("mapa", dropna=False, sort=False):
+        linhas.append(
+            {
+                "mapa": mapa,
+                "periodo_inicio": inicio,
+                "periodo_fim": fim,
+                "scrims_mapa": len(grupo),
+                "scrims_total": total,
+                "cobertura_pct": len(grupo) / total * 100,
+                "status_amostra": _status_amostra(total, minimo_amostra),
+                "ids_mapa": _ids(grupo),
+                "ids_origem": ids_periodo,
+            }
+        )
+    return pd.DataFrame(linhas, columns=colunas)
+
+
+def atualizar_resumos_sqlite(
+    df_scrims: pd.DataFrame,
+    apelidos: pd.DataFrame | None = None,
+    periodo_dias: int = 30,
+    minimo_amostra: int = 5,
+    data_fim: str | date | datetime | pd.Timestamp | None = None,
+    caminho_banco: str | Path = CAMINHO_BANCO_PADRAO,
+) -> dict[str, pd.DataFrame]:
+    """Calcula os indicadores e substitui suas tabelas-resumo no SQLite."""
+    funcoes = {
+        "resumo_i01": calcular_i01_aproveitamento_por_mapa,
+        "resumo_i02": calcular_i02_saldo_medio_rounds,
+        "resumo_i04": calcular_i04_aproveitamento_por_agente,
+        "resumo_i05": calcular_i05_sequencia_atual,
+        "resumo_i06": calcular_i06_variacao_aproveitamento,
+        "resumo_i10": calcular_i10_cobertura_treino,
+    }
+    resumos = {
+        nome: funcao(
+            df_scrims,
+            periodo_dias=periodo_dias,
+            minimo_amostra=minimo_amostra,
+            data_fim=data_fim,
+            apelidos=apelidos,
+        )
+        for nome, funcao in funcoes.items()
+    }
+
+    caminho = Path(caminho_banco)
+    caminho.parent.mkdir(parents=True, exist_ok=True)
+    engine = create_engine(URL.create("sqlite", database=str(caminho)))
+    try:
+        with engine.begin() as conexao:
+            for nome, resumo in resumos.items():
+                persistivel = resumo.copy()
+                for coluna in persistivel.columns:
+                    if persistivel[coluna].dtype == object:
+                        persistivel[coluna] = persistivel[coluna].map(
+                            lambda valor: (
+                                json.dumps(valor, ensure_ascii=False)
+                                if isinstance(valor, (list, tuple, dict))
+                                else valor
+                            )
+                        )
+                persistivel.to_sql(
+                    nome,
+                    con=conexao,
+                    if_exists="replace",
+                    index=False,
+                )
+    finally:
+        engine.dispose()
+    return resumos
