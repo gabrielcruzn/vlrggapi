@@ -27,8 +27,8 @@ padronizar nomes; os vínculos com IDs oficiais do VLR.gg são selecionados
 explicitamente na tela e não são inferidos por semelhança.
 
 As opções **Equipes**, **Jogadores** e **Scrims** aparecem lado a lado no topo;
-Scrims não depende de uma busca por equipe. Em **Criar time fictício e cadastrar
-jogadores**, informe o nome do time e um jogador por linha. Ao cadastrar cada
+Scrims não depende de uma busca por equipe. Em **Criar time**, informe o nome
+do time e um jogador por linha. Ao cadastrar cada
 mapa, os campos de abates, mortes e HS% são exibidos para o elenco atual. Esses
 valores ficam no SQLite ligados ao `id_scrim`; alterar o elenco não apaga os
 registros anteriores.

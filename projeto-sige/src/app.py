@@ -2988,12 +2988,12 @@ def _renderizar_scrims() -> None:
         time_ficticio = carregar_time_ficticio()
     except (OSError, sqlite3.Error) as erro:
         time_ficticio = {"nome": "", "jogadores": []}
-        st.error(f"Não foi possível carregar o time fictício: {erro}")
+        st.error(f"Não foi possível carregar os dados do time: {erro}")
 
-    with st.expander("Criar time fictício e cadastrar jogadores"):
+    with st.expander("Criar time"):
         with st.form("form-time-ficticio"):
             nome_time = st.text_input(
-                "Nome do time fictício",
+                "Nome do time",
                 value=time_ficticio["nome"],
                 key="nome-time-ficticio",
             )
@@ -3010,9 +3010,9 @@ def _renderizar_scrims() -> None:
                     texto_jogadores.splitlines(),
                 )
             except (OSError, sqlite3.Error, ValueError) as erro:
-                st.error(f"Não foi possível salvar o time fictício: {erro}")
+                st.error(f"Não foi possível salvar o time: {erro}")
             else:
-                st.success("Time fictício e elenco salvos.")
+                st.success("Time e elenco salvos.")
                 st.rerun()
         if time_ficticio["nome"]:
             st.caption(
@@ -3020,7 +3020,7 @@ def _renderizar_scrims() -> None:
                 f"{len(time_ficticio['jogadores'])} jogador(es)."
             )
 
-    with st.expander("Equipe de referência para o indicador I07"):
+    with st.expander("Equipe de referência"):
         try:
             equipe_referencia = carregar_equipe_referencia()
         except (OSError, sqlite3.Error, ValueError) as erro:
@@ -3229,7 +3229,7 @@ def _renderizar_scrims() -> None:
                     }
                 )
         else:
-            st.info("Cadastre o time fictício e o elenco para registrar estatísticas individuais.")
+            st.info("Cadastre o time e o elenco para registrar estatísticas individuais.")
         enviar_scrim = st.form_submit_button("Salvar scrim e atualizar indicadores", type="primary", use_container_width=True)
     if enviar_scrim:
         if not adversario.strip():
@@ -3294,7 +3294,7 @@ def _renderizar_scrims() -> None:
         )
 
     if scrims is not None and not scrims.empty:
-        with st.expander("Consultar estatísticas individuais do time fictício"):
+        with st.expander("Consultar estatísticas individuais do time"):
             registros_scrim = scrims.sort_values(
                 "data_hora", ascending=False
             ).to_dict("records")
@@ -3480,7 +3480,7 @@ def _renderizar_scrims() -> None:
     except (TypeError, ValueError) as erro:
         st.error(f"Não foi possível calcular os alertas: {erro}")
     else:
-        with st.expander("Alertas A1–A4"):
+        with st.expander("Alertas"):
             if alertas.empty:
                 st.info(
                     "Nenhum alerta ativo. A1 e A3 dependem de metas configuradas."

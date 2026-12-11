@@ -491,6 +491,11 @@ def test_tela_scrims_abre_sem_buscar_equipe(monkeypatch):
         "Scrims",
     ]
     assert any("Cadastrar scrim" in item.value for item in app.subheader)
+    assert any(item.label == "Criar time" for item in app.expander)
+    assert any(item.label == "Equipe de referência" for item in app.expander)
+    assert "Nome do time" in [item.label for item in app.text_input]
+    assert not any("fictício" in item.label.lower() for item in app.expander)
+    assert not any("fictício" in item.label.lower() for item in app.text_input)
     assert any(item.label == "Abates · Jogador A" for item in app.number_input)
     assert any(item.label == "HS% · Jogador A" for item in app.number_input)
     assert not any(
@@ -520,6 +525,7 @@ def test_scrims_e_controles_abrem_sem_login(monkeypatch):
         item.label for item in app.text_input
     ]
     assert any(item.label == "Relatórios e simulação" for item in app.expander)
+    assert any(item.label == "Alertas" for item in app.expander)
 
 
 def test_tela_ficha_jogador_oferece_50_e_todas_as_partidas(monkeypatch):
