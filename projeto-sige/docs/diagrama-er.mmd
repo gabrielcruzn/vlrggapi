@@ -1,0 +1,62 @@
+erDiagram
+    SCRIM ||--o{ AUDITORIA_SCRIMS : "id_scrim (lógico)"
+    SCRIM }o--o| APELIDO_EQUIPE : "adversario / apelido"
+    APELIDO_EQUIPE ||--o{ SCRIM : "nome_padronizado"
+    ADVERSARIO_SCRIM ||--o| EQUIPE_VLRGG : "team_id selecionado"
+    EQUIPE_VLRGG ||--o{ DADOS_OFICIAIS : "team_id / match_id"
+    SCRIM }o--o{ RESUMO_INDICADOR : "ids_origem em JSON"
+    DADOS_OFICIAIS }o--o{ RESUMO_INDICADOR : "ids_origem em JSON"
+    CONFIGURACAO ||--o{ RESUMO_INDICADOR : "parâmetros de cálculo"
+    EQUIPE_VLRGG ||--o{ JOGADOR : "team_id"
+
+    SCRIM {
+        string id_scrim
+        datetime data_hora
+        string adversario
+        string mapa
+        integer placar_nosso
+        integer placar_adv
+    }
+    AUDITORIA_SCRIMS {
+        string id_auditoria
+        string id_scrim
+        string status
+        string motivo
+        json origem_json
+    }
+    APELIDO_EQUIPE {
+        string apelido
+        string nome_padronizado
+    }
+    ADVERSARIO_SCRIM {
+        string adversario PK
+        string team_id
+        string team_name
+    }
+    EQUIPE_VLRGG {
+        string team_id
+        string team_name
+    }
+    DADOS_OFICIAIS {
+        string match_id
+        string endpoint
+        json resposta
+    }
+    RESUMO_INDICADOR {
+        string tabela_resumo
+        string dimensoes
+        string ids_origem
+    }
+    CONFIGURACAO {
+        string chave PK
+        string valor
+    }
+    JOGADOR {
+        string id_jogador PK
+        string team_id
+        string alias
+        string atualizado_em
+    }
+
+    %% Relações entre arquivos CSV, snapshots e tabelas de resumo são lógicas:
+    %% os resumos guardam IDs em JSON, não chaves estrangeiras SQLite.

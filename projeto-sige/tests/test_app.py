@@ -3,10 +3,18 @@ from pathlib import Path
 
 import pandas as pd
 import pytest
+import requests
 from src.app import (
+    _atualizar_resumos_scrims,
     bandeira_pais,
     calcular_resumo_jogador,
+    carregar_detalhes_partidas,
+    carregar_equipe_referencia,
+    carregar_mapeamentos_adversarios,
+    carregar_metas_alertas,
+    carregar_minimo_amostra,
     carregar_resumos_sqlite,
+    carregar_snapshot_segmentos,
     destacar_mapas,
     extrair_equipes_busca,
     extrair_ids_origem,
@@ -15,6 +23,7 @@ from src.app import (
     formatar_data,
     formatar_identidade_equipe,
     formatar_identidade_jogador,
+    importar_scrims_csv,
     jogador_clicado,
     link_http_valido,
     obter_hora_partida,
@@ -29,8 +38,16 @@ from src.app import (
     preparar_tabela_elenco,
     preparar_tabela_times_anteriores,
     preparar_tabela_top_jogadores,
+    requisitar_segmentos,
+    requisitar_segmentos_com_snapshot,
+    salvar_equipe_referencia,
+    salvar_mapeamento_adversario,
+    salvar_metas_alertas,
+    salvar_minimo_amostra,
+    salvar_snapshot_segmentos,
     url_agente,
 )
+from src.transform import atualizar_resumos_sqlite as persistir_resumos_sqlite
 from streamlit.testing.v1 import AppTest
 
 
@@ -163,11 +180,264 @@ def test_carregar_resumos_sqlite_lê_tabelas_existentes(tmp_path):
             conexao,
             index=False,
         )
+        pd.DataFrame([{"id_scrim": "s1", "status": "válido"}]).to_sql(
+            "auditoria_scrims",
+            conexao,
+            index=False,
+        )
 
     resumos = carregar_resumos_sqlite(caminho)
 
-    assert list(resumos) == ["resumo_i01"]
+    assert list(resumos) == ["resumo_i01", "auditoria_scrims"]
     assert resumos["resumo_i01"].iloc[0]["mapa"] == "Bind"
+    assert resumos["auditoria_scrims"].iloc[0]["id_scrim"] == "s1"
+
+
+def test_salvar_e_carregar_equipe_referencia(tmp_path):
+    caminho = tmp_path / "sige.sqlite"
+    equipe = {"id": "123", "name": "LOUD"}
+    with sqlite3.connect(caminho) as conexao:
+        pd.DataFrame([{"adversario": "Team A"}]).to_sql(
+            "resumo_i07", conexao, index=False
+        )
+
+    salvar_equipe_referencia(equipe, caminho)
+
+    assert carregar_equipe_referencia(caminho) == equipe
+    with sqlite3.connect(caminho) as conexao:
+        resumo_removido = conexao.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='resumo_i07'"
+        ).fetchone()
+    assert resumo_removido is None
+
+
+def test_minimo_amostra_usa_padrao_e_persiste_configuracao(tmp_path):
+    caminho = tmp_path / "sige.sqlite"
+
+    assert carregar_minimo_amostra(caminho) == 5
+    salvar_minimo_amostra(7, caminho)
+
+    assert carregar_minimo_amostra(caminho) == 7
+    with pytest.raises(ValueError, match="maior que zero"):
+        salvar_minimo_amostra(0, caminho)
+
+
+def test_metas_alertas_sao_opcionais_validas_e_persistidas(tmp_path):
+    caminho = tmp_path / "sige.sqlite"
+
+    assert carregar_metas_alertas(caminho) == {
+        "meta_aproveitamento_pct": None,
+        "minimo_sequencia_vitorias": None,
+    }
+    salvar_metas_alertas(55.5, 3, caminho)
+    assert carregar_metas_alertas(caminho) == {
+        "meta_aproveitamento_pct": 55.5,
+        "minimo_sequencia_vitorias": 3,
+    }
+    salvar_metas_alertas(None, None, caminho)
+    assert carregar_metas_alertas(caminho) == {
+        "meta_aproveitamento_pct": None,
+        "minimo_sequencia_vitorias": None,
+    }
+    with pytest.raises(ValueError, match="entre 0 e 100"):
+        salvar_metas_alertas(101, 2, caminho)
+    with pytest.raises(ValueError, match="positiva"):
+        salvar_metas_alertas(None, 0, caminho)
+
+
+def test_snapshot_de_api_e_usado_quando_a_requisicao_falha(tmp_path, monkeypatch):
+    segmentos = [{"title": "Notícia", "url_path": "/news/1"}]
+    salvar_snapshot_segmentos("noticias", segmentos, tmp_path)
+
+    def api_offline(*_args, **_kwargs):
+        raise requests.ConnectionError("API indisponível")
+
+    monkeypatch.setattr("src.app.requisitar_segmentos", api_offline)
+    resultado, usou_snapshot = requisitar_segmentos_com_snapshot(
+        "http://api",
+        "/v2/news",
+        "noticias",
+        pasta_raw=tmp_path,
+    )
+
+    assert usou_snapshot is True
+    assert resultado == segmentos
+    assert carregar_snapshot_segmentos("noticias", tmp_path) == segmentos
+
+
+def test_snapshot_ausente_retorna_erro_com_causa_da_api(tmp_path, monkeypatch):
+    def api_offline(*_args, **_kwargs):
+        raise requests.ConnectionError("API indisponível")
+
+    monkeypatch.setattr("src.app.requisitar_segmentos", api_offline)
+
+    with pytest.raises(RuntimeError, match="API indisponível"):
+        requisitar_segmentos_com_snapshot(
+            "http://api",
+            "/v2/news",
+            "noticias",
+            pasta_raw=tmp_path,
+        )
+
+
+def test_salvar_e_carregar_mapeamento_de_adversario(tmp_path):
+    caminho = tmp_path / "sige.sqlite"
+
+    salvar_mapeamento_adversario(
+        "Paper Rex",
+        {"id": "123", "name": "Paper Rex", "tag": "PRX"},
+        caminho,
+    )
+
+    assert carregar_mapeamentos_adversarios(caminho) == {
+        "Paper Rex": {"id": "123", "name": "Paper Rex"}
+    }
+
+
+def test_atualizar_resumos_scrims_consulta_ranking_da_equipe_salva(monkeypatch):
+    chamadas = {}
+
+    monkeypatch.setattr(
+        "src.app.carregar_equipe_referencia",
+        lambda: {"id": "123", "name": "LOUD"},
+    )
+    monkeypatch.setattr(
+        "src.app.requisitar_segmentos_com_snapshot",
+        lambda *args: ([
+            {"rank": "1", "team": "LOUD"},
+            {"rank": "2", "team": "Paper Rex"},
+        ], False),
+    )
+
+    def capturar_atualizacao(*args, **kwargs):
+        chamadas["args"] = args
+        chamadas["kwargs"] = kwargs
+        return {}
+
+    monkeypatch.setattr("src.app.atualizar_resumos_sqlite", capturar_atualizacao)
+    _atualizar_resumos_scrims(
+        pd.DataFrame(
+            columns=[
+                "id_scrim",
+                "data_hora",
+                "adversario",
+                "mapa",
+                "placar_nosso",
+                "placar_adv",
+                "lado_inicial",
+                "agentes",
+            ]
+        ),
+        None,
+    )
+
+    assert chamadas["args"][0].empty
+    assert chamadas["kwargs"]["equipe_referencia"] == "LOUD"
+    assert chamadas["kwargs"]["rankings"]["team"].tolist() == ["LOUD", "Paper Rex"]
+
+
+def test_atualizar_resumos_scrims_usa_historico_e_stats_mapeados(
+    monkeypatch, tmp_path
+):
+    scrims = pd.DataFrame(
+        [
+            {
+                "id_scrim": "s1",
+                "data_hora": "2026-12-01",
+                "adversario": "Team A",
+                "mapa": "Ascent",
+                "placar_nosso": 13,
+                "placar_adv": 8,
+                "lado_inicial": "Ataque",
+                "agentes": "Jett",
+            }
+        ]
+    )
+    partidas = [
+        {"match_id": f"m{i}", "date": f"2026/12/0{i}", "result": "win"}
+        for i in range(1, 6)
+    ]
+    estatisticas = [
+        {"map": "Ascent", "games": 4},
+        {"map": "Bind", "games": 2},
+    ]
+    monkeypatch.setattr(
+        "src.app.carregar_mapeamentos_adversarios",
+        lambda: {"Team A": {"id": "123", "name": "Team A"}},
+    )
+    monkeypatch.setattr("src.app.carregar_equipe_referencia", lambda: None)
+    monkeypatch.setattr(
+        "src.app.requisitar_segmentos_com_snapshot",
+        lambda _base, rota, _snapshot, _params=(): (
+            (
+                partidas
+                if rota.endswith("/matches")
+                else estatisticas
+                if rota.endswith("/stats")
+                else [
+                {
+                    "title": "Team A news",
+                    "description": "",
+                    "date": "2 days ago",
+                    "url_path": "https://vlr.gg/news/1",
+                }
+                ]
+            ),
+            False,
+        ),
+    )
+    monkeypatch.setattr(
+        "src.app.atualizar_resumos_sqlite",
+        lambda *args, **kwargs: persistir_resumos_sqlite(
+            *args, caminho_banco=tmp_path / "sige.sqlite", **kwargs
+        ),
+    )
+
+    resumos = _atualizar_resumos_scrims(scrims, None)
+
+    assert resumos["resumo_i08"].iloc[0]["forma_pct"] == 100
+    assert resumos["resumo_i08"].iloc[0]["ids_origem"] == [
+        "m5",
+        "m4",
+        "m3",
+        "m2",
+        "m1",
+    ]
+    assert resumos["resumo_i09"].set_index("mapa")["partidas"].to_dict() == {
+        "Ascent": 4,
+        "Bind": 2,
+    }
+    assert resumos["resumo_i09"].iloc[0]["ids_origem"] == ["team:123"]
+    assert resumos["resumo_i09"].iloc[0]["fonte_origem"] == "/v2/team/123/stats"
+    assert resumos["resumo_i11"].iloc[0]["noticias_7_dias"] == 1
+
+
+def test_importar_scrims_csv_valida_e_impede_ids_existentes(tmp_path):
+    caminho = tmp_path / "scrims.csv"
+    dados = pd.DataFrame(
+        [
+            {
+                "id_scrim": "s1",
+                "data_hora": "2026-12-01",
+                "adversario": "Equipe A",
+                "mapa": "Ascent",
+                "placar_nosso": 13,
+                "placar_adv": 8,
+                "lado_inicial": "Ataque",
+                "agentes": "Jett;Sova",
+            }
+        ]
+    )
+
+    importados = importar_scrims_csv(
+        dados.to_csv(index=False).encode("utf-8"),
+        caminho,
+    )
+
+    assert importados["id_scrim"].tolist() == ["s1"]
+    with pytest.raises(ValueError, match="IDs de scrim já cadastrados"):
+        importar_scrims_csv(dados.to_csv(index=False).encode("utf-8"), caminho)
+    assert pd.read_csv(caminho)["id_scrim"].tolist() == ["s1"]
 
 
 def test_formatadores_usam_campos_disponiveis_sem_inventar_dados():
@@ -204,16 +474,101 @@ def test_tela_scrims_abre_sem_buscar_equipe(monkeypatch):
         "requests.get",
         lambda *args, **kwargs: RespostaAgentes(),
     )
+    monkeypatch.setattr(
+        "src.scrim_roster.carregar_time_ficticio",
+        lambda: {"nome": "Time de teste", "jogadores": ["Jogador A"]},
+    )
     caminho_app = Path(__file__).resolve().parents[1] / "src" / "app.py"
-    app = AppTest.from_file(str(caminho_app)).run()
+    app = AppTest.from_file(str(caminho_app))
+    app.run()
 
-    app.radio(key="secao-equipe").set_value("Scrims").run()
+    app.radio(key="modo-navegacao").set_value("Scrims").run()
 
     assert not app.exception
+    assert app.radio(key="modo-navegacao").options == [
+        "Equipes",
+        "Jogadores",
+        "Scrims",
+    ]
     assert any("Cadastrar scrim" in item.value for item in app.subheader)
+    assert any(item.label == "Abates · Jogador A" for item in app.number_input)
+    assert any(item.label == "HS% · Jogador A" for item in app.number_input)
     assert not any(
         item.label == "Nome da equipe no VLR.gg" for item in app.text_input
     )
+
+
+def test_scrims_e_controles_abrem_sem_login(monkeypatch):
+    class RespostaAgentes:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"data": []}
+
+    monkeypatch.setattr("requests.get", lambda *args, **kwargs: RespostaAgentes())
+    caminho_app = Path(__file__).resolve().parents[1] / "src" / "app.py"
+    app = AppTest.from_file(str(caminho_app))
+    app.run()
+    app.radio(key="modo-navegacao").set_value("Scrims").run()
+
+    assert not app.exception
+    assert "Scrims mínimos para sinalizar amostra suficiente" in [
+        item.label for item in app.number_input
+    ]
+    assert "Meta de aproveitamento por mapa (%)" in [
+        item.label for item in app.text_input
+    ]
+    assert any(item.label == "Relatórios e simulação" for item in app.expander)
+
+
+def test_tela_ficha_jogador_oferece_50_e_todas_as_partidas(monkeypatch):
+    class RespostaJogador:
+        def __init__(self, dados):
+            self.dados = dados
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self.dados
+
+    def requisicao(url, *args, **kwargs):
+        if url.endswith("/v2/player/123"):
+            dados = {
+                "status": "success",
+                "data": {"segments": [{"name": "Demo", "agent_stats": []}]},
+            }
+        elif url.endswith("/v2/player/123/matches"):
+            dados = {"status": "success", "data": {"segments": []}}
+        elif url.endswith("/v2/stats"):
+            dados = {"status": "success", "data": {"segments": []}}
+        else:
+            raise AssertionError(f"Requisição inesperada: {url}")
+        return RespostaJogador(dados)
+
+    monkeypatch.setattr("requests.get", requisicao)
+    requisitar_segmentos.clear()
+    carregar_detalhes_partidas.clear()
+    try:
+        caminho_app = Path(__file__).resolve().parents[1] / "src" / "app.py"
+        app = AppTest.from_file(str(caminho_app))
+        app.session_state["modo-navegacao"] = "Jogadores"
+        app.session_state["ficha-jogador-id"] = "123"
+        app.session_state["ficha-jogador-origem"] = "global-top"
+        app.run()
+    finally:
+        requisitar_segmentos.clear()
+        carregar_detalhes_partidas.clear()
+
+    assert not app.exception
+    assert list(app.selectbox(key="amostra-mapas-123").options) == [
+        "5",
+        "10",
+        "20",
+        "50",
+        "Todas",
+    ]
 AGENTE_API = {
     "agent": "omen",
     "usage_count": "237",
@@ -466,12 +821,100 @@ def test_bandeira_pais_gera_emoji_e_ignora_desconhecido():
     assert bandeira_pais("bra") == ""
 
 
-def test_url_agente_monta_url_do_catalogo():
-    assert (
-        url_agente("Omen")
-        == "https://www.vlr.gg/img/vlr/game/agents/omen.png"
-    )
+def test_url_agente_usa_png_do_catalogo():
+    catalogo = [
+        {"nome": "Omen", "imagem": "https://media.valorant-api.com/omen.png"},
+        {"nome": "Jett", "imagem": "javascript:alert(1)"},
+    ]
+
+    assert url_agente("Omen", catalogo) == "https://media.valorant-api.com/omen.png"
+    assert url_agente("omen", catalogo) == "https://media.valorant-api.com/omen.png"
+    assert url_agente("Jett", catalogo) is None
+    assert url_agente("Omen", []) is None
     assert url_agente("") is None
+
+
+def test_carregar_detalhes_partidas_pagina_todo_historico(monkeypatch):
+    paginas = {
+        1: [{"match_id": "101"}, {"match_id": "102"}],
+        2: [{"match_id": "103"}],
+        3: [],
+    }
+    paginas_consultadas = []
+    ids_detalhes = []
+
+    def requisitar(_base_url, rota, parametros=()):
+        if rota.endswith("/matches"):
+            pagina = int(dict(parametros)["page"])
+            paginas_consultadas.append(pagina)
+            return paginas[pagina]
+        match_id = rota.split("/")[3]
+        ids_detalhes.append(match_id)
+        return [{"match_id": match_id, "maps": []}]
+
+    monkeypatch.setattr("src.app.requisitar_segmentos", requisitar)
+    carregar_detalhes_partidas.clear()
+    try:
+        detalhes = carregar_detalhes_partidas("http://api", "9", None)
+    finally:
+        carregar_detalhes_partidas.clear()
+
+    assert paginas_consultadas == [1, 2, 3]
+    assert ids_detalhes == ["101", "102", "103"]
+    assert [partida["match_id"] for partida in detalhes] == ids_detalhes
+
+
+def test_carregar_detalhes_partidas_limita_a_50_partidas(monkeypatch):
+    paginas_consultadas = []
+    ids_detalhes = []
+
+    def requisitar(_base_url, rota, parametros=()):
+        if rota.endswith("/matches"):
+            pagina = int(dict(parametros)["page"])
+            paginas_consultadas.append(pagina)
+            inicio = (pagina - 1) * 10 + 1
+            return [{"match_id": str(match_id)} for match_id in range(inicio, inicio + 10)]
+        match_id = rota.split("/")[3]
+        ids_detalhes.append(match_id)
+        return [{"match_id": match_id, "maps": []}]
+
+    monkeypatch.setattr("src.app.requisitar_segmentos", requisitar)
+    carregar_detalhes_partidas.clear()
+    try:
+        detalhes = carregar_detalhes_partidas("http://api", "9", 50)
+    finally:
+        carregar_detalhes_partidas.clear()
+
+    assert paginas_consultadas == [1, 2, 3, 4, 5]
+    assert len(ids_detalhes) == len(detalhes) == 50
+    assert ids_detalhes[0] == "1"
+    assert ids_detalhes[-1] == "50"
+
+
+def test_carregar_detalhes_partidas_respeita_retry_after(monkeypatch):
+    chamadas = []
+    esperas = []
+    resposta = requests.Response()
+    resposta.status_code = 429
+    resposta.headers["Retry-After"] = "2"
+
+    def requisitar(*_args, **_kwargs):
+        chamadas.append(True)
+        if len(chamadas) == 1:
+            raise requests.HTTPError("limite de chamadas", response=resposta)
+        return []
+
+    monkeypatch.setattr("src.app.requisitar_segmentos", requisitar)
+    monkeypatch.setattr("src.app.time.sleep", esperas.append)
+    carregar_detalhes_partidas.clear()
+    try:
+        detalhes = carregar_detalhes_partidas("http://api", "9", None)
+    finally:
+        carregar_detalhes_partidas.clear()
+
+    assert detalhes == []
+    assert len(chamadas) == 2
+    assert esperas == [2]
 
 
 def test_calcular_resumo_jogador_pondera_por_rounds():

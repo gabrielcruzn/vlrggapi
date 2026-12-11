@@ -2,5 +2,7 @@ requests
 pandas
 SQLAlchemy
 streamlit>=1.68
+fastapi>=0.110
+uvicorn[standard]>=0.29
 pytest
 

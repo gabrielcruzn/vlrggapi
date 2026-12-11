@@ -195,6 +195,7 @@ def test_parse_maps_resolves_live_picked_badge_to_the_picking_team():
 def test_parse_maps_reads_legacy_picked_badge_team_name():
     maps = _parse_maps(parse_html(BASE_MATCH_HTML))
 
+    assert [entry["game_id"] for entry in maps] == ["game-1", "game-2"]
     assert [entry["picked_by"] for entry in maps] == ["Team One", "Team Two"]
     assert [entry["map_name"] for entry in maps] == ["Ascent", "Bind"]
 

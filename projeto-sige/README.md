@@ -38,20 +38,23 @@ Com a API em execução, inicie o painel:
 python -m streamlit run src\app.py
 ```
 
-O painel abre em `http://localhost:8501`. Busque pelo nome da equipe na barra
-lateral e selecione a equipe correta nos resultados do VLR.gg.
+O painel abre em `http://localhost:8501` sem exigir login.
 
 ## Executar SIGE e API com Docker
 
-Instale e inicie o Docker Desktop. Na raiz `projeto-sige`, rode:
+Instale e inicie o Docker Desktop. Na raiz `projeto-sige`, inicie os serviços:
 
 ```powershell
 docker compose up --build
 ```
 
-Abra `http://localhost:8501` e busque o nome da equipe. O Compose inicia a API e
-o painel; dentro da rede Docker, o SIGE consulta a API pelo serviço
-`vlrggapi:3001`. Para encerrar, use `Ctrl+C` e depois:
+Abra `http://localhost:8501`. O Compose inicia a API `vlrggapi`, o painel e a
+API JSON SIGE, sem exigir login. A API JSON fica em
+`http://127.0.0.1:8502/api/v1/kpis`. Ambos os serviços SIGE usam o mesmo SQLite
+montado em `data/`; as portas do painel e da API JSON ficam limitadas ao
+computador local e não devem ser publicadas em uma rede pública.
+
+Para encerrar, use `Ctrl+C` e depois:
 
 ```powershell
 docker compose down
@@ -67,6 +70,9 @@ para exibir estatísticas de agentes quando a API disponibiliza esses dados.
 A seleção de equipe continua sendo feita pela busca na barra lateral. O painel
 oficial não usa nem mistura dados do CSV de scrims.
 
+As opções principais **Equipes**, **Jogadores** e **Scrims** ficam lado a lado
+no topo. A área de Scrims é independente da busca de equipes.
+
 ## Cadastro de scrims
 
 O cadastro e os indicadores ficam na seção **Scrims**, independente da busca
@@ -75,6 +81,11 @@ visualmente por retratos carregados do catálogo Valorant-API. O CSV mantém
 `agentes` para os aliados e adiciona `agentes_adversarios` para a composição
 inimiga. Os indicadores locais de scrims continuam usando apenas `agentes`
 aliados.
+
+Na tela **Scrims**, é possível cadastrar um time fictício e seu elenco. Ao
+registrar um mapa, o operador pode informar abates, mortes e HS% de cada jogador;
+essas estatísticas ficam no SQLite vinculadas ao `id_scrim`, sem alterar o CSV
+de resultados.
 
 Para iniciar a planilha local de scrims, copie os modelos e preencha os
 registros:
@@ -110,9 +121,9 @@ retornando ao contexto anterior. A ficha mostra:
 - resumo calculado a partir das estatísticas por agente: premiações, rounds,
   rating e ACS ponderados por rounds, K/D agregado e os agentes mais jogados;
 - **desempenho por mapa** calculado a partir das últimas partidas (amostra de
-  5, 10 ou 20): jogos, vitórias, aproveitamento, rating, ACS, K/D, KAST, ADR e
-  HS%, com destaque para o melhor e o pior mapa (usa ACS quando o VLR.gg não
-  publica o rating da partida);
+  5, 10, 20, 50 ou todas): jogos, vitórias, aproveitamento, rating, ACS, K/D,
+  KAST, ADR e HS%, com destaque para o melhor e o pior mapa (usa ACS quando o
+  VLR.gg não publica o rating da partida);
 - estatísticas por agente (17 métricas) com retrato de cada agente;
 - times anteriores com logo e colocações em eventos com link;
 - histórico de partidas paginado e o resumo de vitórias/derrotas da página.
@@ -154,9 +165,27 @@ python src\ingest.py
 Endpoints consultados:
 
 - `/v2/match?q=results&num_pages=1`
+- `/v2/events`
 - `/v2/rankings?region=br`
 - `/v2/stats?region=americas&timespan=all`
 - `/v2/news`
 
 As capturas de `data/raw/` são ignoradas pelo Git; mantenha cópias externas se
 precisar arquivar esses dados.
+
+Para atualizar snapshots e resumos sem abrir o painel:
+
+```powershell
+.\.venv\Scripts\python.exe -m src.refresh
+```
+
+Esse comando pode ser configurado no Agendador de Tarefas do Windows; detalhes
+em [docs/guia-usuario.md](./docs/guia-usuario.md).
+
+## Documentação de dados
+
+- [Indicadores e regras](./docs/indicadores.md)
+- [Guia do usuário](./docs/guia-usuario.md)
+- [Contrato da API JSON](./docs/api-json.md)
+- [Dicionário de dados](./docs/dicionario-dados.md)
+- [Diagrama ER](./docs/diagrama-er.mmd)

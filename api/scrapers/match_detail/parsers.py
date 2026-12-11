@@ -618,6 +618,7 @@ def _parse_maps(html: HTMLParser) -> list[dict]:
         rounds = _parse_rounds(game_elem)
 
         maps.append({
+            "game_id": game_id,
             "map_name": map_name,
             "picked_by": picked_by,
             "duration": duration,

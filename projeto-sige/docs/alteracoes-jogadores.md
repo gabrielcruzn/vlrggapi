@@ -14,7 +14,7 @@ perfil era exibido como um bloco abaixo da lista, sem navegação própria.
 Agora o painel tem duas navegações no topo:
 
 - **Equipes** — fluxo original (busca da equipe, visão geral, elenco,
-  estatísticas, partidas, notícias e transferências).
+  estatísticas, partidas, scrims e transferências).
 - **Jogadores** — consulta global, sem precisar escolher equipe.
 
 Dentro da navegação global existem dois blocos:
@@ -177,8 +177,8 @@ Função: `calcular_resumo_jogador`. A partir de `agent_stats`:
 Funções:
 
 - `carregar_detalhes_partidas` — pega as partidas recentes em
-  `/v2/player/<id>/matches` e busca os detalhes de cada uma em
-  `/v2/match/<id>/details?include=maps,teams`, em paralelo (4 por vez).
+  `/v2/player/<id>/matches` de forma paginada e busca os detalhes de cada uma em
+  `/v2/match/<id>/details?include=maps,teams`, respeitando o `Retry-After` da API.
 - `preparar_desempenho_mapas` — percorre `maps[].players.team1/team2`, localiza
   o jogador pelo apelido, identifica o lado (team1/team2) e agrega por mapa:
   jogos, vitórias, derrotas, aproveitamento, rating, ACS, K/D, KAST, ADR e
@@ -186,8 +186,9 @@ Funções:
 - `destacar_mapas` — escolhe o melhor e o pior mapa por rating; se o VLR.gg
   não publicou rating em pelo menos dois mapas, usa ACS como critério.
 
-A amostra é configurável em **5, 10 ou 20 partidas** (padrão 5). A tela avisa
-quando a amostra veio parcial (por exemplo, se a API limitar requisições).
+A amostra é configurável em **5, 10, 20, 50 ou todas as partidas** (padrão 5).
+“Todas” percorre até 100 páginas do histórico; pode demorar para jogadores com
+muitas partidas. A tela avisa quando a amostra limitada veio parcial.
 
 ### Demais blocos
 
@@ -242,8 +243,8 @@ imagem. O serviço `vlrggapi` precisa estar saudável para a ficha funcionar.
   por nome.
 - O desempenho por mapa usa o **apelido atual**. Partidas disputadas com outro
   apelido não entram na amostra.
-- A análise de mapas consome requisições "caras" da API. O padrão de 5
-  partidas e o cache reduzem o risco de HTTP 429.
+- A análise de mapas consome requisições "caras" da API. O cache e o tratamento
+  de `Retry-After` respeitam o limite; “Todas” pode levar mais tempo.
 - `social_links` e `news` do perfil não são exibidos: os links vêm genéricos
   (do próprio VLR) e as notícias vêm vazias.
 - A aba **Elenco** mantém o seletor de jogador + botão para abrir a ficha; a

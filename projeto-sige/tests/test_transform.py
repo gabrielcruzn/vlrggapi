@@ -11,7 +11,11 @@ from src.transform import (
     calcular_i04_aproveitamento_por_agente,
     calcular_i05_sequencia_atual,
     calcular_i06_variacao_aproveitamento,
+    calcular_i07_aproveitamento_contra_superior,
+    calcular_i08_forma_recente_adversario,
+    calcular_i09_mapas_mais_jogados_adversario,
     calcular_i10_cobertura_treino,
+    calcular_i11_noticias_recentes_adversario,
     carregar_jogadores,
     funcao_indica_comissao,
     obter_origens,
@@ -334,6 +338,157 @@ def test_i10_cobertura_por_mapa_e_sem_scrims_no_periodo():
     assert sem_scrims.empty
 
 
+def test_i07_aproveitamento_somente_contra_ranking_superior():
+    df = pd.DataFrame(
+        [
+            scrim("s1", "2026-12-01", "PRX", "Ascent", 13, 8),
+            scrim("s2", "2026-12-02", "Paper Rex", "Ascent", 13, 9),
+            scrim("s3", "2026-12-03", "PRX", "Ascent", 8, 13),
+            scrim("s4", "2026-12-04", "Paper Rex", "Ascent", 13, 11),
+            scrim("s5", "2026-12-05", "PRX", "Ascent", 10, 13),
+            scrim("s6", "2026-12-06", "Team Lower", "Ascent", 13, 8),
+        ]
+    )
+    rankings = pd.DataFrame(
+        [
+            {"rank": "2", "team": "Paper Rex"},
+            {"rank": "5", "team": "My Team"},
+            {"rank": "8", "team": "Team Lower"},
+        ]
+    )
+
+    resultado = calcular_i07_aproveitamento_contra_superior(
+        df,
+        rankings,
+        "My Team",
+        minimo_amostra=5,
+        data_fim=FIM,
+        apelidos=APELIDOS,
+    )
+
+    # Paper Rex está em 2º, acima da equipe em 5º: 3 vitórias em 5 scrims = 60%.
+    assert len(resultado) == 1
+    linha = resultado.iloc[0]
+    assert linha["adversario"] == "Paper Rex"
+    assert linha["mapa"] == "Ascent"
+    assert linha["scrims"] == 5
+    assert linha["vitorias"] == 3
+    assert linha["aproveitamento_pct"] == 60
+    assert linha["ids_origem"] == ["s1", "s2", "s3", "s4", "s5"]
+
+
+def test_i08_forma_usa_as_cinco_partidas_oficiais_mais_recentes():
+    partidas = pd.DataFrame(
+        [
+            {"match_id": f"m{i}", "date": f"2026-12-0{i}", "result": resultado}
+            for i, resultado in enumerate(
+                ["win", "loss", "win", "win", "loss", "win"], start=1
+            )
+        ]
+    )
+
+    resultado = calcular_i08_forma_recente_adversario(partidas, "Equipe A")
+
+    # As cinco mais recentes (m6 a m2) têm 3 vitórias em 5 partidas = 60%.
+    linha = resultado.iloc[0]
+    assert linha["partidas_consideradas"] == 5
+    assert linha["vitorias"] == 3
+    assert linha["sequencia_vitorias"] == 1
+    assert linha["forma_pct"] == 60
+    assert linha["status_amostra"] == "suficiente"
+    assert linha["ids_origem"] == ["m6", "m5", "m4", "m3", "m2"]
+
+
+def test_i08_marca_historico_menor_que_cinco_como_insuficiente():
+    partidas = pd.DataFrame(
+        [
+            {"match_id": "m1", "date": "2026-12-01", "result": "win"},
+            {"match_id": "m2", "date": "2026-12-02", "result": "loss"},
+            {"match_id": "m3", "date": "2026-12-03", "result": "win"},
+        ]
+    )
+
+    linha = calcular_i08_forma_recente_adversario(partidas, "Equipe A").iloc[0]
+
+    assert linha["partidas_consideradas"] == 3
+    assert pd.isna(linha["forma_pct"])
+    assert linha["status_amostra"] == "amostra insuficiente"
+
+
+def test_i09_conta_mapas_e_guarda_ids_das_partidas():
+    mapas = pd.DataFrame(
+        [
+            {"match_id": "m1", "map_name": "Ascent"},
+            {"match_id": "m1", "map_name": "Bind"},
+            {"match_id": "m2", "map_name": "Ascent"},
+            {"match_id": "m2", "map_name": "Bind"},
+            {"match_id": "m3", "map_name": "Ascent"},
+        ]
+    )
+
+    resultado = calcular_i09_mapas_mais_jogados_adversario(mapas, "Equipe A")
+    ascent = resultado.loc[resultado["mapa"] == "Ascent"].iloc[0]
+
+    # Ascent aparece em 3 mapas oficiais, Bind em 2; IDs rastreiam cada aparição.
+    assert ascent["partidas"] == 3
+    assert ascent["ids_origem"] == ["m1", "m2", "m3"]
+    assert resultado.set_index("mapa")["partidas"].to_dict() == {
+        "Ascent": 3,
+        "Bind": 2,
+    }
+
+
+def test_i11_conta_noticias_recentes_que_mencionam_nome_ou_apelido():
+    noticias = pd.DataFrame(
+        [
+            {
+                "title": "PRX vence a série",
+                "description": "",
+                "date": "2 days ago",
+                "url_path": "https://vlr.gg/news/1",
+            },
+            {
+                "title": "Atualização do VCT",
+                "description": "Paper Rex confirma escalação",
+                "date": "6 days ago",
+                "url_path": "https://vlr.gg/news/2",
+            },
+            {
+                "title": "Paper Rex contrata jogador",
+                "description": "",
+                "date": "8 days ago",
+                "url_path": "https://vlr.gg/news/3",
+            },
+            {
+                "title": "Mudança em outra equipe",
+                "description": "",
+                "date": "2 days ago",
+                "url_path": "https://vlr.gg/news/4",
+            },
+            {
+                "title": "SPRXY vence",
+                "description": "",
+                "date": "2 days ago",
+                "url_path": "https://vlr.gg/news/5",
+            },
+        ]
+    )
+
+    resultado = calcular_i11_noticias_recentes_adversario(
+        noticias,
+        "Paper Rex",
+        apelidos=APELIDOS,
+        data_fim=FIM,
+    ).iloc[0]
+
+    # Duas notícias citam Paper Rex/PRX dentro de 7 dias; as outras são excluídas.
+    assert resultado["noticias_7_dias"] == 2
+    assert resultado["ids_origem"] == [
+        "https://vlr.gg/news/1",
+        "https://vlr.gg/news/2",
+    ]
+
+
 def test_periodo_vazio_e_persistencia_dos_resumos(tmp_path):
     df = pd.DataFrame(
         [
@@ -383,8 +538,34 @@ def test_periodo_vazio_e_persistencia_dos_resumos(tmp_path):
         "resumo_i05",
         "resumo_i06",
         "resumo_i10",
+        "auditoria_scrims",
     }.issubset(tabelas)
     assert ids == "[]"
+
+
+def test_atualizar_resumos_registra_auditoria_sem_repetir_linhas(tmp_path):
+    df = pd.DataFrame(
+        [
+            scrim("s1", "2026-12-01", "A", "Ascent", 13, 8),
+            scrim("s2", "2026-12-01", "A", "Ascent", 13, 8),
+            scrim("s3", "2026-12-02", "B", "Bind", 12, 10),
+        ]
+    )
+    banco = tmp_path / "auditoria.sqlite"
+
+    # Há uma scrim válida, uma duplicata do mesmo resultado e um placar inválido.
+    atualizar_resumos_sqlite(df, data_fim=FIM, caminho_banco=banco)
+    atualizar_resumos_sqlite(df, data_fim=FIM, caminho_banco=banco)
+
+    with sqlite3.connect(banco) as conexao:
+        linhas = conexao.execute(
+            "SELECT id_scrim, status, motivo FROM auditoria_scrims ORDER BY id_scrim"
+        ).fetchall()
+    assert linhas == [
+        ("s1", "válido", None),
+        ("s2", "duplicado", "duplicata conforme RN06"),
+        ("s3", "placar inválido", "vencedor não chegou a 13 rounds"),
+    ]
 
 
 def test_preparar_jogadores_normaliza_elenco_e_ignora_sem_id():

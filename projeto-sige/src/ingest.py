@@ -15,6 +15,7 @@ RAW_DIR = Path(__file__).resolve().parents[1] / "data" / "raw"
 # Rotas e parâmetros confirmados na documentação/código da API vlrggapi.
 ENDPOINTS = {
     "partidas_resultados": ("/v2/match", {"q": "results", "num_pages": 1}),
+    "eventos": ("/v2/events", {}),
     "rankings_br": ("/v2/rankings", {"region": "br"}),
     "estatisticas": ("/v2/stats", {"region": "americas", "timespan": "all"}),
     "noticias": ("/v2/news", {}),

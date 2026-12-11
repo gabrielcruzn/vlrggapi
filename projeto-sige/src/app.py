@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
+import re
 import sqlite3
-from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+import time
+from datetime import date, datetime, timedelta
 from html import escape
 from pathlib import Path
 from urllib.parse import urlparse
@@ -17,13 +19,31 @@ import requests
 import streamlit as st
 from sqlalchemy.exc import SQLAlchemyError
 
+from src.filters import calcular_resumos_filtrados
+from src.reporting import (
+    gerar_alertas,
+    gerar_ficha_adversario,
+    gerar_relatorio_pre_campeonato,
+    gerar_relatorio_semanal,
+    serializar_relatorio_csv,
+    serializar_relatorio_json,
+    simular_vitoria_adicional,
+)
+from src.scrim_roster import (
+    carregar_estatisticas_scrim,
+    carregar_time_ficticio,
+    salvar_estatisticas_scrim,
+    salvar_time_ficticio,
+)
 from src.transform import (
     CAMINHO_BANCO_PADRAO,
     atualizar_resumos_sqlite,
+    calcular_i07_aproveitamento_contra_superior,
     carregar_jogadores,
     funcao_indica_comissao,
     obter_origens,
     persistir_jogadores,
+    preparar_scrims,
 )
 
 API_BASE_URL = os.getenv("VLRGGAPI_BASE_URL", "http://127.0.0.1:3001").rstrip("/")
@@ -38,10 +58,28 @@ TABELAS_RESUMO = (
     "resumo_i04",
     "resumo_i05",
     "resumo_i06",
+    "resumo_i07",
+    "resumo_i08",
+    "resumo_i09",
     "resumo_i10",
+    "resumo_i11",
 )
 TOP_JOGADORES = 10
 ROUNDS_MINIMOS_TOP = 200
+MAX_PAGINAS_HISTORICO_JOGADOR = 100
+MAPAS_DISPONIVEIS = (
+    "Ascent",
+    "Bind",
+    "Breeze",
+    "Fracture",
+    "Haven",
+    "Icebox",
+    "Lotus",
+    "Pearl",
+    "Split",
+    "Sunset",
+    "Abyss",
+)
 
 
 def extrair_segmentos(resposta: object) -> list[dict]:
@@ -110,6 +148,78 @@ def requisitar_segmentos(
     except ValueError as erro:
         raise ValueError("A API retornou conteúdo que não é JSON válido.") from erro
     return extrair_segmentos(conteudo)
+
+
+def salvar_snapshot_segmentos(
+    nome: str,
+    segmentos: list[dict],
+    pasta_raw: str | Path | None = None,
+) -> Path:
+    """Acrescenta um snapshot normalizado sem alterar arquivos brutos existentes."""
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+", nome):
+        raise ValueError("Nome inválido para o snapshot.")
+    destino = (
+        Path(pasta_raw)
+        if pasta_raw is not None
+        else DIRETORIO_DADOS / "raw"
+    )
+    destino.mkdir(parents=True, exist_ok=True)
+    momento = datetime.now().astimezone().strftime("%Y%m%d_%H%M%S_%f")
+    caminho = destino / f"{nome}_{momento}.json"
+    caminho.write_text(
+        json.dumps(
+            {"status": "success", "data": {"segments": segmentos}},
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    return caminho
+
+
+def carregar_snapshot_segmentos(
+    nome: str,
+    pasta_raw: str | Path | None = None,
+) -> list[dict]:
+    """Lê o snapshot mais recente de um conjunto de segmentos da API."""
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+", nome):
+        raise ValueError("Nome inválido para o snapshot.")
+    diretorio = (
+        Path(pasta_raw)
+        if pasta_raw is not None
+        else DIRETORIO_DADOS / "raw"
+    )
+    arquivos = sorted(diretorio.glob(f"{nome}_*.json"))
+    if not arquivos:
+        raise FileNotFoundError(f"Nenhum snapshot encontrado para '{nome}'.")
+    try:
+        conteudo = json.loads(arquivos[-1].read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as erro:
+        raise ValueError(f"O snapshot '{arquivos[-1].name}' não é válido.") from erro
+    return extrair_segmentos(conteudo)
+
+
+def requisitar_segmentos_com_snapshot(
+    base_url: str,
+    rota: str,
+    nome_snapshot: str,
+    parametros: tuple[tuple[str, str], ...] = (),
+    pasta_raw: str | Path | None = None,
+) -> tuple[list[dict], bool]:
+    """Usa a API e, em falha, recorre ao último snapshot disponível."""
+    try:
+        segmentos = requisitar_segmentos(base_url, rota, parametros)
+    except (requests.RequestException, ValueError) as erro_api:
+        try:
+            segmentos = carregar_snapshot_segmentos(nome_snapshot, pasta_raw)
+        except (OSError, ValueError) as erro_snapshot:
+            raise RuntimeError(
+                f"Falha na API ({erro_api}) e não há snapshot utilizável "
+                f"para '{nome_snapshot}' ({erro_snapshot})."
+            ) from erro_api
+        return segmentos, True
+    salvar_snapshot_segmentos(nome_snapshot, segmentos, pasta_raw)
+    return segmentos, False
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -296,12 +406,20 @@ def bandeira_pais(codigo: object) -> str:
     return "".join(chr(0x1F1E6 + ord(letra) - ord("a")) for letra in texto)
 
 
-def url_agente(agente: object) -> str | None:
-    """URL do retrato do agente no catálogo do VLR.gg."""
-    slug = str(agente or "").strip().lower()
-    if not slug:
+def url_agente(
+    agente: object, catalogo: list[dict] | None = None
+) -> str | None:
+    """Localiza o PNG do agente no catálogo oficial do Valorant."""
+    nome = str(agente or "").strip().casefold()
+    if not nome or not isinstance(catalogo, list):
         return None
-    return f"https://www.vlr.gg/img/vlr/game/agents/{slug}.png"
+    for item in catalogo:
+        if (
+            isinstance(item, dict)
+            and str(item.get("nome") or "").strip().casefold() == nome
+        ):
+            return link_http_valido(item.get("imagem"))
+    return None
 
 
 def jogador_clicado(clique: object, ids: object) -> str | None:
@@ -540,11 +658,362 @@ def carregar_resumos_sqlite(
                 conexao,
             )["name"]
         )
-        return {
+        resumos = {
             tabela: pd.read_sql_query(f'SELECT * FROM "{tabela}"', conexao)
             for tabela in TABELAS_RESUMO
             if tabela in nomes_tabelas
         }
+        if "auditoria_scrims" in nomes_tabelas:
+            resumos["auditoria_scrims"] = pd.read_sql_query(
+                "SELECT * FROM auditoria_scrims ORDER BY id_scrim",
+                conexao,
+            )
+        return resumos
+
+
+def carregar_equipe_referencia(
+    caminho_banco: str | Path = CAMINHO_BANCO_PADRAO,
+) -> dict | None:
+    """Lê a equipe salva para o indicador I07."""
+    caminho = Path(caminho_banco)
+    if not caminho.is_file():
+        return None
+    with sqlite3.connect(caminho) as conexao:
+        tabela = conexao.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' "
+            "AND name='sige_configuracoes'"
+        ).fetchone()
+        if tabela is None:
+            return None
+        registro = conexao.execute(
+            "SELECT valor FROM sige_configuracoes WHERE chave='equipe_referencia'"
+        ).fetchone()
+    if registro is None:
+        return None
+    equipe = json.loads(registro[0])
+    if (
+        not isinstance(equipe, dict)
+        or not str(equipe.get("id", "")).isdigit()
+        or not str(equipe.get("name", "")).strip()
+    ):
+        raise ValueError("A configuração da equipe de referência está inválida.")
+    return {"id": str(equipe["id"]), "name": str(equipe["name"]).strip()}
+
+
+def salvar_equipe_referencia(
+    equipe: dict,
+    caminho_banco: str | Path = CAMINHO_BANCO_PADRAO,
+) -> None:
+    """Persiste a equipe escolhida para a comparação de ranking do I07."""
+    team_id = str(equipe.get("id", "")).strip()
+    team_name = str(equipe.get("name", "")).strip()
+    if not team_id.isdigit() or not team_name:
+        raise ValueError("Selecione uma equipe válida retornada pela API.")
+    caminho = Path(caminho_banco)
+    caminho.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(caminho) as conexao:
+        conexao.execute(
+            "CREATE TABLE IF NOT EXISTS sige_configuracoes "
+            "(chave TEXT PRIMARY KEY, valor TEXT NOT NULL)"
+        )
+        conexao.execute(
+            "INSERT OR REPLACE INTO sige_configuracoes (chave, valor) "
+            "VALUES ('equipe_referencia', ?)",
+            (json.dumps({"id": team_id, "name": team_name}, ensure_ascii=False),),
+        )
+        conexao.execute("DROP TABLE IF EXISTS resumo_i07")
+
+
+def carregar_minimo_amostra(
+    caminho_banco: str | Path = CAMINHO_BANCO_PADRAO,
+) -> int:
+    """Lê o mínimo configurável da amostra; o padrão de negócio é cinco."""
+    caminho = Path(caminho_banco)
+    if not caminho.is_file():
+        return 5
+    with sqlite3.connect(caminho) as conexao:
+        existe = conexao.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' "
+            "AND name='sige_configuracoes'"
+        ).fetchone()
+        if existe is None:
+            return 5
+        registro = conexao.execute(
+            "SELECT valor FROM sige_configuracoes WHERE chave='minimo_amostra'"
+        ).fetchone()
+    if registro is None:
+        return 5
+    try:
+        valor = int(registro[0])
+    except (TypeError, ValueError) as erro:
+        raise ValueError("O mínimo de amostra salvo não é um inteiro válido.") from erro
+    if valor < 1:
+        raise ValueError("O mínimo de amostra salvo precisa ser maior que zero.")
+    return valor
+
+
+def salvar_minimo_amostra(
+    minimo: int,
+    caminho_banco: str | Path = CAMINHO_BANCO_PADRAO,
+) -> None:
+    """Persiste o mínimo de amostra configurado pelo gerente."""
+    if minimo < 1:
+        raise ValueError("O mínimo de amostra precisa ser maior que zero.")
+    caminho = Path(caminho_banco)
+    caminho.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(caminho) as conexao:
+        conexao.execute(
+            "CREATE TABLE IF NOT EXISTS sige_configuracoes "
+            "(chave TEXT PRIMARY KEY, valor TEXT NOT NULL)"
+        )
+        conexao.execute(
+            "INSERT OR REPLACE INTO sige_configuracoes (chave, valor) "
+            "VALUES ('minimo_amostra', ?)",
+            (str(minimo),),
+        )
+
+
+def carregar_metas_alertas(
+    caminho_banco: str | Path = CAMINHO_BANCO_PADRAO,
+) -> dict[str, float | int | None]:
+    """Lê metas opcionais; campos ausentes não recebem valores presumidos."""
+    valores: dict[str, float | int | None] = {
+        "meta_aproveitamento_pct": None,
+        "minimo_sequencia_vitorias": None,
+    }
+    caminho = Path(caminho_banco)
+    if not caminho.is_file():
+        return valores
+    with sqlite3.connect(caminho) as conexao:
+        existe = conexao.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' "
+            "AND name='sige_configuracoes'"
+        ).fetchone()
+        if existe is None:
+            return valores
+        registros = dict(
+            conexao.execute(
+                "SELECT chave, valor FROM sige_configuracoes "
+                "WHERE chave IN ('meta_aproveitamento_pct', "
+                "'minimo_sequencia_vitorias')"
+            ).fetchall()
+        )
+    if "meta_aproveitamento_pct" in registros:
+        try:
+            meta = float(registros["meta_aproveitamento_pct"])
+        except (TypeError, ValueError) as erro:
+            raise ValueError("A meta de aproveitamento salva é inválida.") from erro
+        if not 0 <= meta <= 100:
+            raise ValueError("A meta de aproveitamento precisa estar entre 0 e 100.")
+        valores["meta_aproveitamento_pct"] = meta
+    if "minimo_sequencia_vitorias" in registros:
+        try:
+            sequencia = int(registros["minimo_sequencia_vitorias"])
+        except (TypeError, ValueError) as erro:
+            raise ValueError("A sequência mínima salva precisa ser um inteiro.") from erro
+        if sequencia < 1:
+            raise ValueError("A sequência mínima de vitórias precisa ser positiva.")
+        valores["minimo_sequencia_vitorias"] = sequencia
+    return valores
+
+
+def salvar_metas_alertas(
+    meta_aproveitamento_pct: float | None,
+    minimo_sequencia_vitorias: int | None,
+    caminho_banco: str | Path = CAMINHO_BANCO_PADRAO,
+) -> None:
+    """Salva os limites configuráveis sem definir metas como padrão."""
+    if meta_aproveitamento_pct is not None and not 0 <= meta_aproveitamento_pct <= 100:
+        raise ValueError("A meta de aproveitamento precisa estar entre 0 e 100.")
+    if minimo_sequencia_vitorias is not None and minimo_sequencia_vitorias < 1:
+        raise ValueError("A sequência mínima de vitórias precisa ser positiva.")
+    caminho = Path(caminho_banco)
+    caminho.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(caminho) as conexao:
+        conexao.execute(
+            "CREATE TABLE IF NOT EXISTS sige_configuracoes "
+            "(chave TEXT PRIMARY KEY, valor TEXT NOT NULL)"
+        )
+        for chave, valor in (
+            ("meta_aproveitamento_pct", meta_aproveitamento_pct),
+            ("minimo_sequencia_vitorias", minimo_sequencia_vitorias),
+        ):
+            if valor is None:
+                conexao.execute(
+                    "DELETE FROM sige_configuracoes WHERE chave=?",
+                    (chave,),
+                )
+            else:
+                conexao.execute(
+                    "INSERT OR REPLACE INTO sige_configuracoes (chave, valor) "
+                    "VALUES (?, ?)",
+                    (chave, str(valor)),
+                )
+
+
+def carregar_mapeamentos_adversarios(
+    caminho_banco: str | Path = CAMINHO_BANCO_PADRAO,
+) -> dict[str, dict[str, str]]:
+    """Lê os vínculos explícitos entre nomes de scrim e IDs oficiais VLR.gg."""
+    caminho = Path(caminho_banco)
+    if not caminho.is_file():
+        return {}
+    with sqlite3.connect(caminho) as conexao:
+        existe = conexao.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' "
+            "AND name='sige_mapeamentos_adversarios'"
+        ).fetchone()
+        if existe is None:
+            return {}
+        linhas = conexao.execute(
+            "SELECT adversario, team_id, team_name "
+            "FROM sige_mapeamentos_adversarios"
+        ).fetchall()
+    return {
+        adversario: {"id": team_id, "name": team_name}
+        for adversario, team_id, team_name in linhas
+    }
+
+
+def salvar_mapeamento_adversario(
+    adversario: str,
+    equipe: dict,
+    caminho_banco: str | Path = CAMINHO_BANCO_PADRAO,
+) -> None:
+    """Salva o ID escolhido pelo usuário; não associa nomes automaticamente."""
+    nome = str(adversario).strip()
+    team_id = str(equipe.get("id", "")).strip()
+    team_name = str(equipe.get("name", "")).strip()
+    if not nome or not team_id.isdigit() or not team_name:
+        raise ValueError("Informe o adversário e selecione uma equipe válida da API.")
+    caminho = Path(caminho_banco)
+    caminho.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(caminho) as conexao:
+        conexao.execute(
+            "CREATE TABLE IF NOT EXISTS sige_mapeamentos_adversarios "
+            "(adversario TEXT PRIMARY KEY, team_id TEXT NOT NULL, "
+            "team_name TEXT NOT NULL)"
+        )
+        conexao.execute(
+            "INSERT OR REPLACE INTO sige_mapeamentos_adversarios "
+            "(adversario, team_id, team_name) VALUES (?, ?, ?)",
+            (nome, team_id, team_name),
+        )
+
+
+def _coletar_dados_adversarios(
+    scrims: pd.DataFrame,
+    apelidos: pd.DataFrame | None,
+) -> tuple[dict[str, pd.DataFrame], dict[str, tuple[str, pd.DataFrame]], list[str]]:
+    """Busca o histórico recente e estatísticas oficiais dos adversários mapeados."""
+    preparadas = preparar_scrims(scrims, apelidos)
+    elegiveis = preparadas.loc[
+        preparadas["placar_valido"] & ~preparadas["duplicado"]
+    ]
+    nomes = list(elegiveis["adversario_padronizado"].dropna().unique())
+    mapeamentos = carregar_mapeamentos_adversarios()
+    historicos = {}
+    estatisticas = {}
+    sem_mapeamento = []
+    for adversario in nomes:
+        equipe = mapeamentos.get(adversario)
+        if equipe is None:
+            sem_mapeamento.append(adversario)
+            continue
+        historico, usou_snapshot = requisitar_segmentos_com_snapshot(
+            API_BASE_URL,
+            f"/v2/team/{equipe['id']}/matches",
+            f"oponente_partidas_{equipe['id']}",
+            (("page", "1"),),
+        )
+        if usou_snapshot:
+            st.warning(f"Usando histórico salvo da API para {adversario}.")
+        mapas, usou_snapshot = requisitar_segmentos_com_snapshot(
+            API_BASE_URL,
+            f"/v2/team/{equipe['id']}/stats",
+            f"oponente_stats_{equipe['id']}",
+        )
+        if usou_snapshot:
+            st.warning(f"Usando estatísticas salvas da API para {adversario}.")
+        historicos[adversario] = pd.DataFrame(
+            historico, columns=None if historico else ["match_id", "date", "result"]
+        )
+        estatisticas[adversario] = (
+            equipe["id"],
+            pd.DataFrame(mapas, columns=None if mapas else ["map", "games"]),
+        )
+    return historicos, estatisticas, sem_mapeamento
+
+
+def _atualizar_resumos_scrims(
+    scrims: pd.DataFrame,
+    apelidos: pd.DataFrame | None,
+) -> dict[str, pd.DataFrame]:
+    minimo_amostra = carregar_minimo_amostra()
+    historicos, estatisticas, sem_mapeamento = _coletar_dados_adversarios(
+        scrims, apelidos
+    )
+    if sem_mapeamento:
+        st.warning(
+            "I08/I09 não foram calculados para adversários sem vínculo com uma "
+            "equipe VLR.gg: " + ", ".join(sem_mapeamento)
+        )
+    adversarios = (
+        preparar_scrims(scrims, apelidos)
+        .loc[lambda dados: dados["placar_valido"] & ~dados["duplicado"]]
+        ["adversario_padronizado"]
+        .dropna()
+        .astype(str)
+        .drop_duplicates()
+        .tolist()
+    )
+    noticias_adversarios = None
+    if adversarios:
+        try:
+            noticias_api, usou_snapshot = requisitar_segmentos_com_snapshot(
+                API_BASE_URL,
+                "/v2/news",
+                "noticias",
+            )
+            if usou_snapshot:
+                st.warning("API de notícias indisponível; usando o snapshot salvo.")
+        except (requests.RequestException, ValueError, RuntimeError) as erro:
+            st.warning(f"I11 não foi atualizado porque notícias estão indisponíveis: {erro}")
+        else:
+            noticias_adversarios = {
+                adversario: pd.DataFrame(
+                    noticias_api,
+                    columns=(
+                        None
+                        if noticias_api
+                        else ["title", "description", "date", "url_path"]
+                    ),
+                )
+                for adversario in adversarios
+            }
+    equipe = carregar_equipe_referencia()
+    if equipe is None:
+        rankings = None
+    else:
+        ranking_dados, usou_snapshot = requisitar_segmentos_com_snapshot(
+            API_BASE_URL,
+            "/v2/rankings",
+            "rankings_br",
+            (("region", "br"),),
+        )
+        if usou_snapshot:
+            st.warning("API de rankings indisponível; usando o snapshot salvo.")
+        rankings = pd.DataFrame(ranking_dados)
+    return atualizar_resumos_sqlite(
+        scrims,
+        apelidos,
+        minimo_amostra=minimo_amostra,
+        rankings=rankings,
+        equipe_referencia=equipe["name"] if equipe else None,
+        historicos_adversarios=historicos,
+        estatisticas_adversarios=estatisticas,
+        noticias_adversarios=noticias_adversarios,
+    )
 
 
 def _carregar_equipe(team_id: str) -> dict:
@@ -749,7 +1218,35 @@ def _renderizar_origens(
     scrims: pd.DataFrame | None,
     coluna_ids: str = "ids_origem",
 ) -> None:
-    if scrims is None or scrims.empty or coluna_ids not in resumo.columns:
+    if coluna_ids not in resumo.columns:
+        return
+    if "origens_json" in resumo.columns:
+        escolhas_api: dict[str, int] = {}
+        for indice, linha in resumo.iterrows():
+            dimensoes = [
+                str(linha[coluna])
+                for coluna in ("adversario", "mapa")
+                if coluna in linha.index and pd.notna(linha[coluna])
+            ]
+            rotulo = " · ".join(dimensoes) or f"Registro {indice + 1}"
+            if rotulo in escolhas_api:
+                rotulo = f"{rotulo} ({indice + 1})"
+            escolhas_api[rotulo] = indice
+        if not escolhas_api:
+            return
+        selecionado = st.selectbox(
+            f"Ver dados oficiais de origem — {titulo}",
+            options=list(escolhas_api),
+            key=f"origens-api-{titulo}",
+        )
+        valor = resumo.loc[escolhas_api[selecionado], "origens_json"]
+        try:
+            dados_origem = json.loads(valor) if isinstance(valor, str) else valor
+        except json.JSONDecodeError as erro:
+            raise ValueError("Os dados oficiais de origem não são JSON válido.") from erro
+        st.json(dados_origem)
+        return
+    if scrims is None or scrims.empty:
         return
     escolhas: dict[str, list[str]] = {}
     for indice, linha in resumo.iterrows():
@@ -791,7 +1288,11 @@ def _renderizar_tabela_resumo(
         if resumo.empty:
             st.info("Sem registros para este indicador no período.")
             return
-        colunas_ids = [coluna for coluna in resumo if coluna.startswith("ids_")]
+        colunas_ids = [
+            coluna
+            for coluna in resumo
+            if coluna.startswith("ids_") or coluna == "origens_json"
+        ]
         tabela = resumo.drop(columns=colunas_ids).rename(
             columns={
                 "mapa": "Mapa",
@@ -803,6 +1304,11 @@ def _renderizar_tabela_resumo(
                 "scrims": "Scrims",
                 "vitorias": "Vitórias",
                 "aproveitamento_pct": "Aproveitamento (%)",
+                "forma_pct": "Forma recente (%)",
+                "eventos": "Eventos",
+                "partidas_consideradas": "Partidas consideradas",
+                "partidas": "Partidas",
+                "noticias_7_dias": "Notícias nos últimos 7 dias",
                 "saldo_medio_rounds": "Saldo médio de rounds",
                 "lado": "Lado",
                 "rounds_vencidos": "Rounds vencidos",
@@ -1075,6 +1581,41 @@ def _registrar_scrim_no_csv(registro: dict) -> pd.DataFrame:
     return novo
 
 
+def importar_scrims_csv(
+    conteudo: bytes,
+    caminho: str | Path = CAMINHO_SCRIMS,
+    caminho_apelidos: str | Path = CAMINHO_APELIDOS,
+) -> pd.DataFrame:
+    """Valida e incorpora scrims de um CSV sem sobrescrever IDs existentes."""
+    novos = pd.read_csv(io.BytesIO(conteudo))
+    apelidos = (
+        pd.read_csv(caminho_apelidos)
+        if Path(caminho_apelidos).is_file()
+        else None
+    )
+    preparar_scrims(novos, apelidos)
+
+    destino = Path(caminho)
+    if destino.is_file():
+        existentes = pd.read_csv(destino)
+        preparar_scrims(existentes, apelidos)
+        ids_existentes = set(existentes["id_scrim"].astype(str))
+        ids_novos = set(novos["id_scrim"].astype(str))
+        conflitos = sorted(ids_existentes.intersection(ids_novos))
+        if conflitos:
+            raise ValueError(
+                "O CSV contém IDs de scrim já cadastrados: "
+                + ", ".join(conflitos)
+            )
+        combinados = pd.concat([existentes, novos], ignore_index=True, sort=False)
+    else:
+        combinados = novos
+
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    combinados.to_csv(destino, index=False, encoding="utf-8")
+    return combinados
+
+
 def calcular_resumo_jogador(perfil: dict) -> dict:
     """Calcula métricas agregadas a partir das estatísticas por agente."""
     agentes = perfil.get("agent_stats")
@@ -1263,35 +1804,161 @@ def destacar_mapas(
 
 @st.cache_data(ttl=300, show_spinner=False)
 def carregar_detalhes_partidas(
-    base_url: str, player_id: str, limite: int
+    base_url: str, player_id: str, limite: int | None
 ) -> list[dict]:
-    """Busca detalhes das partidas recentes para analisar o desempenho por mapa."""
-    partidas = requisitar_segmentos(
-        base_url,
-        f"/v2/player/{player_id}/matches",
-        (("page", "1"),),
-    )
-    ids = [
-        str(partida.get("match_id") or "").strip()
-        for partida in partidas
-        if str(partida.get("match_id") or "").strip().isdigit()
-    ][: max(1, int(limite))]
+    """Busca detalhes recentes ou todo o histórico paginado do jogador."""
+    if limite is not None and limite < 1:
+        raise ValueError("O limite de partidas deve ser positivo.")
+
+    ids: list[str] = []
+    vistos: set[str] = set()
+    for pagina in range(1, MAX_PAGINAS_HISTORICO_JOGADOR + 1):
+        partidas = _requisitar_com_retentativa_limite(
+            base_url,
+            f"/v2/player/{player_id}/matches",
+            (("page", str(pagina)),),
+        )
+        if not partidas:
+            break
+        for partida in partidas:
+            match_id = str(partida.get("match_id") or "").strip()
+            if match_id.isdigit() and match_id not in vistos:
+                vistos.add(match_id)
+                ids.append(match_id)
+                if limite is not None and len(ids) >= limite:
+                    break
+        if limite is not None and len(ids) >= limite:
+            break
     if not ids:
         return []
 
-    def buscar(match_id: str) -> list[dict]:
-        try:
-            return requisitar_segmentos(
-                base_url,
-                f"/v2/match/{match_id}/details",
-                (("include", "maps,teams"),),
-            )
-        except (requests.RequestException, ValueError):
-            return []
+    detalhes = []
+    for match_id in ids:
+        registros = _requisitar_com_retentativa_limite(
+            base_url,
+            f"/v2/match/{match_id}/details",
+            (("include", "maps,teams"),),
+        )
+        if registros:
+            detalhes.append(registros[0])
+    return detalhes
 
-    with ThreadPoolExecutor(max_workers=4) as executor:
-        resultados = list(executor.map(buscar, ids))
-    return [registros[0] for registros in resultados if registros]
+
+def carregar_hs_total_jogador(base_url: str, player_id: str) -> float | None:
+    """Busca o HS% agregado direto da tabela oficial de estatísticas."""
+    segmentos = _requisitar_com_retentativa_limite(
+        base_url,
+        "/v2/stats",
+        (
+            ("region", "all"),
+            ("timespan", "all"),
+            ("min_rounds", "0"),
+            ("min_rating", "0"),
+        ),
+    )
+    jogador = next(
+        (
+            registro
+            for registro in segmentos
+            if str(registro.get("player_id") or "").strip() == player_id
+        ),
+        None,
+    )
+    return _numero(jogador.get("headshot_percentage")) if jogador else None
+
+
+def carregar_logs_detalhes_partidas(
+    base_url: str,
+    detalhes: list[dict],
+) -> list[dict]:
+    """Busca os logs de cada mapa incluído na amostra de partidas analisada."""
+    logs: list[dict] = []
+    for detalhe in detalhes:
+        match_id = str(detalhe.get("match_id") or "").strip()
+        mapas = detalhe.get("maps")
+        if not isinstance(mapas, list) or not mapas:
+            continue
+        if not match_id:
+            raise ValueError("A API não retornou o ID da partida para consultar os logs.")
+        for mapa in mapas:
+            if not isinstance(mapa, dict):
+                raise ValueError("A API retornou um mapa em formato inválido.")
+            game_id = str(mapa.get("game_id") or "").strip()
+            if not game_id:
+                raise ValueError(
+                    "A API não retornou o ID do mapa; atualize a vlrggapi "
+                    "para consultar estatísticas por arma."
+                )
+            logs.extend(
+                _requisitar_com_retentativa_limite(
+                    base_url,
+                    f"/v2/match/{match_id}/logs",
+                    (("game_id", game_id),),
+                )
+            )
+    return logs
+
+
+def preparar_estatisticas_armas(logs: object, apelido: object) -> pd.DataFrame:
+    """Conta abates e mortes por fonte de eliminação nos logs oficiais."""
+    colunas = ["Arma/fonte", "Abates", "Mortes"]
+    if not isinstance(logs, list):
+        raise ValueError("A API não retornou logs de partidas válidos.")
+    nome = str(apelido or "").strip().casefold()
+    if not nome:
+        return pd.DataFrame(columns=colunas)
+
+    acumulado: dict[str, dict[str, int]] = {}
+    for segmento in logs:
+        if not isinstance(segmento, dict):
+            continue
+        rounds = segmento.get("rounds")
+        if not isinstance(rounds, list):
+            continue
+        for round_data in rounds:
+            if not isinstance(round_data, dict):
+                continue
+            eventos = round_data.get("events")
+            if not isinstance(eventos, list):
+                continue
+            for evento in eventos:
+                if not isinstance(evento, dict) or evento.get("type") != "kill":
+                    continue
+                fonte = str(evento.get("source") or "").strip()
+                if not fonte:
+                    continue
+                linha = acumulado.setdefault(fonte, {"Abates": 0, "Mortes": 0})
+                if str(evento.get("player") or "").strip().casefold() == nome:
+                    linha["Abates"] += 1
+                if str(evento.get("victim") or "").strip().casefold() == nome:
+                    linha["Mortes"] += 1
+
+    linhas = [
+        {"Arma/fonte": fonte, **valores}
+        for fonte, valores in acumulado.items()
+    ]
+    linhas.sort(key=lambda linha: (-linha["Abates"], -linha["Mortes"], linha["Arma/fonte"]))
+    return pd.DataFrame(linhas, columns=colunas)
+
+
+def _requisitar_com_retentativa_limite(
+    base_url: str,
+    rota: str,
+    parametros: tuple[tuple[str, str], ...] = (),
+) -> list[dict]:
+    """Espera o Retry-After da API quando o limite de chamadas é atingido."""
+    while True:
+        try:
+            return requisitar_segmentos(base_url, rota, parametros)
+        except requests.HTTPError as erro:
+            resposta = erro.response
+            if resposta is None or resposta.status_code != 429:
+                raise
+            try:
+                espera = int(resposta.headers.get("Retry-After", "60"))
+            except ValueError:
+                espera = 60
+            time.sleep(max(espera, 1))
 
 
 def _abrir_ficha_jogador(player_id: str, origem: str, team_id: str = "") -> None:
@@ -1333,7 +2000,7 @@ def _clique_busca_jogador() -> None:
 
 
 def _trocar_modo_navegacao() -> None:
-    """Ao alternar entre Equipes e Jogadores, encerra a ficha aberta."""
+    """Ao alternar a navegação principal, encerra a ficha aberta."""
     _fechar_ficha_jogador()
 
 
@@ -1394,7 +2061,12 @@ def _renderizar_ficha_jogador(player_id: str, origem: str) -> None:
         st.link_button("Abrir perfil no VLR.gg", url_perfil)
 
     resumo = calcular_resumo_jogador(perfil)
-    metricas = st.columns(5)
+    try:
+        hs_total = carregar_hs_total_jogador(API_BASE_URL, player_id)
+    except (requests.RequestException, ValueError) as erro:
+        hs_total = None
+        st.warning(f"Não foi possível carregar o HS% total do jogador: {erro}")
+    metricas = st.columns(6)
     metricas[0].metric("Premiações", str(perfil.get("total_winnings") or "—"))
     metricas[1].metric(
         "Rounds", f"{resumo['rounds']:,}".replace(",", ".") if resumo["rounds"] else "—"
@@ -1409,12 +2081,24 @@ def _renderizar_ficha_jogador(player_id: str, origem: str) -> None:
     metricas[4].metric(
         "K/D", f"{resumo['kd']:.2f}" if resumo["kd"] is not None else "—"
     )
+    metricas[5].metric(
+        "HS total",
+        f"{hs_total:.1f}%" if hs_total is not None else "—",
+    )
+
+    agentes = perfil.get("agent_stats")
+    agentes = agentes if isinstance(agentes, list) else []
+    try:
+        catalogo_agentes = carregar_agentes_valorant() if agentes else []
+    except (requests.RequestException, ValueError) as erro:
+        st.warning(f"Não foi possível carregar as imagens dos agentes: {erro}")
+        catalogo_agentes = []
 
     if resumo["top_agentes"]:
         st.markdown("**Agentes mais jogados**")
         colunas = st.columns(len(resumo["top_agentes"]))
         for coluna, agente in zip(colunas, resumo["top_agentes"]):
-            foto = url_agente(agente["agente"])
+            foto = url_agente(agente["agente"], catalogo_agentes)
             if foto:
                 coluna.image(foto, width=48)
             coluna.markdown(f"**{agente['agente'].title()}**")
@@ -1427,23 +2111,35 @@ def _renderizar_ficha_jogador(player_id: str, origem: str) -> None:
     )
     amostra = st.selectbox(
         "Partidas analisadas",
-        options=[5, 10, 20],
+        options=[5, 10, 20, 50, "Todas"],
         index=0,
         key=f"amostra-mapas-{player_id}",
     )
+    limite = None if amostra == "Todas" else int(amostra)
+    if limite is None:
+        st.caption(
+            "Inclui todo o histórico disponível, até o limite de 100 páginas da API. "
+            "A análise pode demorar para jogadores com muitas partidas."
+        )
+    detalhes: list[dict] = []
     try:
-        with st.spinner("Analisando os mapas..."):
+        texto_carregamento = (
+            "Analisando todas as partidas..."
+            if limite is None
+            else f"Analisando as últimas {limite} partidas..."
+        )
+        with st.spinner(texto_carregamento):
             detalhes = carregar_detalhes_partidas(
-                API_BASE_URL, player_id, int(amostra)
+                API_BASE_URL, player_id, limite
             )
             tabela_mapas = preparar_desempenho_mapas(detalhes, nome)
     except (requests.RequestException, ValueError) as erro:
         st.error(f"Não foi possível analisar os mapas: {erro}")
         tabela_mapas = pd.DataFrame()
     else:
-        if detalhes and len(detalhes) < int(amostra):
+        if limite is not None and detalhes and len(detalhes) < limite:
             st.caption(
-                f"Amostra parcial: {len(detalhes)} de {int(amostra)} "
+                f"Amostra parcial: {len(detalhes)} de {limite} "
                 "partidas analisadas."
             )
     if tabela_mapas.empty:
@@ -1498,8 +2194,39 @@ def _renderizar_ficha_jogador(player_id: str, origem: str) -> None:
             },
         )
 
-    agentes = perfil.get("agent_stats")
-    agentes = agentes if isinstance(agentes, list) else []
+    st.subheader("Estatísticas por arma")
+    st.caption(
+        "Abates e mortes agrupados pela arma ou habilidade registrada como fonte "
+        "de eliminação nos logs das partidas analisadas acima. A comparação usa "
+        "o apelido atual do jogador."
+    )
+    chave_armas = f"estatisticas-armas-{player_id}-{amostra}"
+    if st.button(
+        "Carregar estatísticas por arma",
+        key=f"carregar-armas-{player_id}-{amostra}",
+        disabled=not detalhes,
+    ):
+        st.session_state.pop(chave_armas, None)
+        try:
+            with st.spinner("Consultando os logs das partidas analisadas..."):
+                logs = carregar_logs_detalhes_partidas(API_BASE_URL, detalhes)
+                tabela_armas = preparar_estatisticas_armas(logs, nome)
+        except (requests.RequestException, ValueError) as erro:
+            st.error(f"Não foi possível carregar as estatísticas por arma: {erro}")
+        else:
+            st.session_state[chave_armas] = tabela_armas.to_dict("records")
+
+    registros_armas = st.session_state.get(chave_armas)
+    if registros_armas is not None:
+        tabela_armas = pd.DataFrame(
+            registros_armas,
+            columns=["Arma/fonte", "Abates", "Mortes"],
+        )
+        if tabela_armas.empty:
+            st.info("Os logs consultados não trouxeram abates com fonte identificada.")
+        else:
+            st.dataframe(tabela_armas, use_container_width=True, hide_index=True)
+
     st.subheader("Estatísticas por agente")
     try:
         tabela_agentes = preparar_tabela_agentes(agentes)
@@ -1513,7 +2240,11 @@ def _renderizar_ficha_jogador(player_id: str, origem: str) -> None:
                 tabela_agentes["Agente"].astype(str).str.title()
             )
             tabela_agentes.insert(
-                0, "Foto", tabela_agentes["Agente"].map(url_agente)
+                0,
+                "Foto",
+                tabela_agentes["Agente"].map(
+                    lambda nome_agente: url_agente(nome_agente, catalogo_agentes)
+                ),
             )
             st.dataframe(
                 tabela_agentes,
@@ -1919,15 +2650,517 @@ def _renderizar_estatisticas(team_id: str) -> None:
         st.dataframe(estatisticas, use_container_width=True, hide_index=True)
 
 
+def _aplicar_filtros_resumo(
+    tabela: pd.DataFrame,
+    filtros: dict[str, object],
+) -> pd.DataFrame:
+    """Aplica dimensões disponíveis sem inventar colunas nos resumos."""
+    resultado = tabela.copy()
+    for chave, coluna in (
+        ("mapa", "mapa"),
+        ("adversario", "adversario"),
+        ("agente", "agente"),
+    ):
+        valor = filtros.get(chave)
+        if valor and coluna in resultado.columns:
+            resultado = resultado.loc[
+                resultado[coluna].astype(str).str.strip().str.casefold()
+                == str(valor).strip().casefold()
+            ]
+    lado = filtros.get("lado_inicial")
+    if lado and "lado_inicial" in resultado.columns:
+        resultado = resultado.loc[
+            resultado["lado_inicial"].astype(str).str.strip().str.casefold()
+            == str(lado).strip().casefold()
+        ]
+
+    inicio = pd.Timestamp(filtros["data_inicio"])
+    fim = pd.Timestamp(filtros["data_fim"]) + pd.Timedelta(days=1)
+    if {"periodo_inicio", "periodo_fim"}.issubset(resultado.columns):
+        data_inicio = pd.to_datetime(resultado["periodo_inicio"], errors="coerce")
+        data_fim = pd.to_datetime(resultado["periodo_fim"], errors="coerce")
+        resultado = resultado.loc[(data_inicio < fim) & (data_fim >= inicio)]
+    return resultado.copy()
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _calcular_resumos_filtrados_cache(
+    scrims: pd.DataFrame,
+    apelidos: pd.DataFrame | None,
+    data_inicio: date,
+    data_fim: date,
+    minimo_amostra: int,
+    mapa: str | None,
+    adversario: str | None,
+    agente: str | None,
+    lado_inicial: str | None,
+) -> dict[str, pd.DataFrame]:
+    """Evita recalcular filtros idênticos a cada rerun do Streamlit."""
+    return calcular_resumos_filtrados(
+        scrims,
+        apelidos,
+        data_inicio,
+        data_fim,
+        minimo_amostra,
+        mapa,
+        adversario,
+        agente,
+        lado_inicial,
+    )
+
+
+def _renderizar_filtros_combinados(
+    scrims: pd.DataFrame,
+    apelidos: pd.DataFrame | None,
+    resumos: dict[str, pd.DataFrame],
+    minimo_amostra: int,
+) -> tuple[dict[str, pd.DataFrame], dict[str, object]]:
+    """Filtra os KPIs por período e dimensões com origem nos scrims reais."""
+    hoje = date.today()
+    padrao = {
+        "data_inicio": hoje - timedelta(days=29),
+        "data_fim": hoje,
+        "mapa": None,
+        "adversario": None,
+        "agente": None,
+        "lado_inicial": None,
+    }
+    filtros = st.session_state.get("filtros-combinados-scrims", padrao)
+    preparados = preparar_scrims(scrims, apelidos)
+    mapas = sorted(preparados["mapa"].dropna().astype(str).unique())
+    adversarios = sorted(
+        preparados["adversario_padronizado"].dropna().astype(str).unique()
+    )
+    agentes = sorted(
+        {
+            agente.strip()
+            for lista in preparados["agentes"].astype("string").fillna("")
+            for agente in lista.split(";")
+            if agente.strip()
+        }
+    )
+    lados = sorted(
+        preparados["lado_inicial"].dropna().astype(str).unique()
+    )
+    with st.expander("Filtros combinados"):
+        with st.form("form-filtros-combinados-scrims"):
+            periodo = st.date_input(
+                "Período",
+                value=(filtros["data_inicio"], filtros["data_fim"]),
+                key="periodo-filtro-combinado-scrims",
+            )
+            colunas = st.columns(4)
+            opcoes = (
+                ("mapa", "Mapa", mapas),
+                ("adversario", "Adversário", adversarios),
+                ("agente", "Agente", agentes),
+                ("lado_inicial", "Lado inicial", lados),
+            )
+            escolhas = {}
+            for coluna, (chave, rotulo, valores) in zip(colunas, opcoes):
+                valores_opcao = ["Todos", *valores]
+                atual = filtros.get(chave)
+                indice = valores_opcao.index(atual) if atual in valores_opcao else 0
+                escolhas[chave] = coluna.selectbox(
+                    rotulo,
+                    valores_opcao,
+                    index=indice,
+                    key=f"filtro-combinado-{chave}",
+                )
+            aplicar = st.form_submit_button("Aplicar filtros")
+        if aplicar:
+            if not isinstance(periodo, (tuple, list)) or len(periodo) != 2:
+                st.error("Selecione uma data inicial e final para o período.")
+                return resumos, filtros
+            if periodo[0] > periodo[1]:
+                st.error("A data inicial precisa ser anterior ou igual à final.")
+                return resumos, filtros
+            st.session_state["filtros-combinados-scrims"] = {
+                "data_inicio": periodo[0],
+                "data_fim": periodo[1],
+                **{
+                    chave: None if valor == "Todos" else valor
+                    for chave, valor in escolhas.items()
+                },
+            }
+            st.rerun()
+
+    filtros = st.session_state.get("filtros-combinados-scrims", padrao)
+    padrao_ativo = (
+        filtros["data_inicio"] == padrao["data_inicio"]
+        and filtros["data_fim"] == padrao["data_fim"]
+        and all(filtros.get(chave) is None for chave in ("mapa", "adversario", "agente", "lado_inicial"))
+    )
+    resumos_filtrados = dict(resumos)
+    if not padrao_ativo:
+        try:
+            resumos_filtrados.update(
+                _calcular_resumos_filtrados_cache(
+                    scrims,
+                    apelidos,
+                    filtros["data_inicio"],
+                    filtros["data_fim"],
+                    minimo_amostra,
+                    mapa=filtros.get("mapa"),
+                    adversario=filtros.get("adversario"),
+                    agente=filtros.get("agente"),
+                    lado_inicial=filtros.get("lado_inicial"),
+                )
+            )
+        except (KeyError, TypeError, ValueError) as erro:
+            st.error(f"Não foi possível aplicar os filtros locais: {erro}")
+            return resumos, filtros
+
+        try:
+            equipe_referencia = carregar_equipe_referencia()
+            if equipe_referencia:
+                rankings = pd.DataFrame(carregar_snapshot_segmentos("rankings_br"))
+                fim_exclusivo = (
+                    pd.Timestamp(filtros["data_fim"]) + pd.Timedelta(days=1)
+                )
+                dados_ate_fim = preparados.loc[
+                    preparados["data_hora"] < fim_exclusivo, scrims.columns
+                ]
+                dias = (
+                    pd.Timestamp(filtros["data_fim"])
+                    - pd.Timestamp(filtros["data_inicio"])
+                ).days + 1
+                resumos_filtrados["resumo_i07"] = (
+                    calcular_i07_aproveitamento_contra_superior(
+                        dados_ate_fim,
+                        rankings,
+                        equipe_referencia["name"],
+                        periodo_dias=dias,
+                        minimo_amostra=minimo_amostra,
+                        data_fim=fim_exclusivo,
+                        apelidos=apelidos,
+                    )
+                )
+        except (OSError, sqlite3.Error, ValueError) as erro:
+            resumos_filtrados["resumo_i07"] = pd.DataFrame()
+            st.warning(
+                "I07 não pôde ser recalculado para esse período; "
+                f"verifique a equipe e o snapshot de ranking ({erro})."
+            )
+
+    for nome, tabela in tuple(resumos_filtrados.items()):
+        if nome.startswith("resumo_i"):
+            resumos_filtrados[nome] = _aplicar_filtros_resumo(tabela, filtros)
+    return resumos_filtrados, filtros
+
+
+def _renderizar_downloads_relatorio(
+    identificador: str,
+    relatorio: dict[str, pd.DataFrame],
+) -> None:
+    colunas = st.columns(2)
+    colunas[0].download_button(
+        "Baixar CSV",
+        data=serializar_relatorio_csv(relatorio),
+        file_name=f"{identificador}.csv",
+        mime="text/csv",
+        key=f"baixar-{identificador}-csv",
+    )
+    colunas[1].download_button(
+        "Baixar JSON",
+        data=serializar_relatorio_json(relatorio),
+        file_name=f"{identificador}.json",
+        mime="application/json",
+        key=f"baixar-{identificador}-json",
+    )
+
+
+def _renderizar_relatorios(
+    resumos: dict[str, pd.DataFrame],
+    scrims: pd.DataFrame,
+    apelidos: pd.DataFrame | None,
+    meta_aproveitamento_pct: float | None,
+    minimo_amostra: int,
+) -> None:
+    """Exibe R1–R3, as exportações abertas e a simulação de uma vitória."""
+    aba_r1, aba_r2, aba_r3 = st.tabs(
+        ["R1 · Semanal", "R2 · Adversário", "R3 · Pré-campeonato"]
+    )
+    with aba_r1:
+        relatorio = gerar_relatorio_semanal(
+            resumos,
+            meta_aproveitamento_pct,
+            minimo_amostra,
+        )
+        for secao, tabela in relatorio.items():
+            st.caption(secao.replace("_", " ").capitalize())
+            st.dataframe(tabela, use_container_width=True, hide_index=True)
+        _renderizar_downloads_relatorio("relatorio_semanal_r1", relatorio)
+    adversarios = []
+    if not scrims.empty and "adversario" in scrims.columns:
+        adversarios = sorted(
+                preparar_scrims(scrims, apelidos)["adversario_padronizado"]
+                .dropna()
+                .astype(str)
+                .str.strip()
+                .unique()
+        )
+    if not adversarios:
+        adversarios = sorted(
+            {
+                str(adversario)
+                for nome in ("resumo_i08", "resumo_i09", "resumo_i11")
+                for adversario in resumos.get(nome, pd.DataFrame())
+                .get("adversario", pd.Series(dtype=str))
+                .dropna()
+                .tolist()
+            }
+        )
+    with aba_r2:
+        if not adversarios:
+            st.info("Cadastre ou vincule um adversário para gerar a ficha R2.")
+        else:
+            selecionado = st.selectbox(
+                "Adversário",
+                adversarios,
+                key="adversario-relatorio-r2",
+            )
+            nome_oficial = None
+            ranking_dados = pd.DataFrame(columns=["rank", "team"])
+            try:
+                mapeamento = carregar_mapeamentos_adversarios().get(selecionado)
+                nome_oficial = mapeamento["name"] if mapeamento else None
+                ranking_dados = pd.DataFrame(
+                    carregar_snapshot_segmentos("rankings_br")
+                )
+            except (OSError, sqlite3.Error, ValueError) as erro:
+                st.warning(f"Ranking indisponível para a ficha do adversário: {erro}")
+            relatorio = gerar_ficha_adversario(
+                selecionado,
+                resumos,
+                scrims,
+                ranking_dados,
+                nome_oficial,
+                apelidos,
+            )
+            if relatorio["ranking_oficial"].empty:
+                st.info("Não há posição desse adversário no snapshot de ranking salvo.")
+            for secao, tabela in relatorio.items():
+                st.caption(secao.replace("_", " ").capitalize())
+                st.dataframe(tabela, use_container_width=True, hide_index=True)
+            _renderizar_downloads_relatorio("ficha_adversario_r2", relatorio)
+
+    with aba_r3:
+        if not adversarios:
+            st.info("Cadastre ou vincule um adversário para gerar o relatório R3.")
+        else:
+            selecionado = st.selectbox(
+                "Adversário do campeonato",
+                adversarios,
+                key="adversario-relatorio-r3",
+            )
+            tabela_r3 = gerar_relatorio_pre_campeonato(selecionado, resumos)
+            st.dataframe(tabela_r3, use_container_width=True, hide_index=True)
+            relatorio = {"mapas_recomendados": tabela_r3}
+            _renderizar_downloads_relatorio("relatorio_pre_campeonato_r3", relatorio)
+            if not tabela_r3.empty:
+                mapas = tabela_r3["mapa"].astype(str).tolist()
+                mapa = st.selectbox("Simular uma vitória em", mapas, key="mapa-simulacao")
+                linha = tabela_r3.loc[tabela_r3["mapa"].astype(str).eq(mapa)].iloc[0]
+                simulacao = simular_vitoria_adicional(
+                    int(linha.get("scrims", 0)),
+                    int(linha.get("vitorias", 0)),
+                )
+                colunas = st.columns(3)
+                colunas[0].metric(
+                    "Aproveitamento atual",
+                    f"{simulacao['aproveitamento_atual_pct']:.1f}%",
+                )
+                colunas[1].metric(
+                    "Após mais uma vitória",
+                    f"{simulacao['aproveitamento_projetado_pct']:.1f}%",
+                )
+                colunas[2].metric(
+                    "Variação projetada",
+                    f"{simulacao['variacao_pp']:+.1f} p.p.",
+                )
+
+
 def _renderizar_scrims() -> None:
     st.header("Scrims")
     st.caption("Cadastre treinos e consulte os indicadores sem precisar selecionar uma equipe.")
+    try:
+        time_ficticio = carregar_time_ficticio()
+    except (OSError, sqlite3.Error) as erro:
+        time_ficticio = {"nome": "", "jogadores": []}
+        st.error(f"Não foi possível carregar o time fictício: {erro}")
+
+    with st.expander("Criar time fictício e cadastrar jogadores"):
+        with st.form("form-time-ficticio"):
+            nome_time = st.text_input(
+                "Nome do time fictício",
+                value=time_ficticio["nome"],
+                key="nome-time-ficticio",
+            )
+            texto_jogadores = st.text_area(
+                "Jogadores do elenco (um nome por linha)",
+                value="\n".join(time_ficticio["jogadores"]),
+                key="jogadores-time-ficticio",
+            )
+            salvar_time = st.form_submit_button("Salvar time e elenco")
+        if salvar_time:
+            try:
+                salvar_time_ficticio(
+                    nome_time,
+                    texto_jogadores.splitlines(),
+                )
+            except (OSError, sqlite3.Error, ValueError) as erro:
+                st.error(f"Não foi possível salvar o time fictício: {erro}")
+            else:
+                st.success("Time fictício e elenco salvos.")
+                st.rerun()
+        if time_ficticio["nome"]:
+            st.caption(
+                f"Elenco ativo: {time_ficticio['nome']} · "
+                f"{len(time_ficticio['jogadores'])} jogador(es)."
+            )
+
+    with st.expander("Equipe de referência para o indicador I07"):
+        try:
+            equipe_referencia = carregar_equipe_referencia()
+        except (OSError, sqlite3.Error, ValueError) as erro:
+            equipe_referencia = None
+            st.error(f"Não foi possível ler a equipe de referência: {erro}")
+        if equipe_referencia:
+            st.caption(
+                f"Equipe atual: {equipe_referencia['name']} "
+                f"(ID VLR.gg {equipe_referencia['id']})."
+            )
+        consulta_equipe = st.text_input(
+            "Buscar equipe no VLR.gg",
+            key="consulta-equipe-referencia-i07",
+        )
+        if st.button(
+            "Buscar equipe de referência",
+            key="buscar-equipe-referencia-i07",
+            disabled=len(consulta_equipe.strip()) < 2,
+        ):
+            try:
+                st.session_state["equipes-referencia-i07"] = buscar_equipes(
+                    API_BASE_URL, consulta_equipe
+                )
+            except (requests.RequestException, ValueError) as erro:
+                st.error(f"Não foi possível buscar a equipe: {erro}")
+        equipes_referencia = st.session_state.get("equipes-referencia-i07", [])
+        if equipes_referencia:
+            escolhida = st.selectbox(
+                "Selecione a equipe correta",
+                equipes_referencia,
+                format_func=formatar_identidade_equipe,
+                key="selecionar-equipe-referencia-i07",
+            )
+            if st.button("Salvar como equipe de referência", key="salvar-equipe-referencia-i07"):
+                try:
+                    salvar_equipe_referencia(escolhida)
+                except (OSError, sqlite3.Error, ValueError) as erro:
+                    st.error(f"Não foi possível salvar a equipe: {erro}")
+                else:
+                    st.success("Equipe de referência salva.")
+                    st.rerun()
+
+    minimo_salvo = 5
+    try:
+        minimo_salvo = carregar_minimo_amostra()
+    except (OSError, sqlite3.Error, ValueError) as erro:
+        st.error(f"Não foi possível carregar o mínimo de amostra: {erro}")
+    with st.expander("Configuração do mínimo de amostra"):
+        minimo_novo = st.number_input(
+            "Scrims mínimos para sinalizar amostra suficiente",
+            min_value=1,
+            value=minimo_salvo,
+            step=1,
+            key="minimo-amostra-scrims",
+        )
+        if st.button("Salvar mínimo de amostra", key="salvar-minimo-amostra"):
+            try:
+                salvar_minimo_amostra(int(minimo_novo))
+            except (OSError, sqlite3.Error, ValueError) as erro:
+                st.error(f"Não foi possível salvar o mínimo: {erro}")
+            else:
+                st.success("Mínimo de amostra atualizado.")
+
+    metas_alertas: dict[str, float | int | None] = {
+        "meta_aproveitamento_pct": None,
+        "minimo_sequencia_vitorias": None,
+    }
+    try:
+        metas_alertas = carregar_metas_alertas()
+    except (OSError, sqlite3.Error, ValueError) as erro:
+        st.error(f"Não foi possível carregar as metas de alertas: {erro}")
+    with st.expander("Metas e limites dos alertas"):
+        st.caption(
+            "As metas ficam vazias até serem definidas. A1 usa a meta de "
+            "aproveitamento e o mínimo de amostra; A3 usa o limite configurado."
+        )
+        meta_atual = metas_alertas["meta_aproveitamento_pct"]
+        sequencia_atual = metas_alertas["minimo_sequencia_vitorias"]
+        meta_texto = st.text_input(
+            "Meta de aproveitamento por mapa (%)",
+            value="" if meta_atual is None else str(meta_atual),
+            key="meta-aproveitamento-configuravel",
+        )
+        sequencia_texto = st.text_input(
+            "Vitórias consecutivas para alertar (A3)",
+            value="" if sequencia_atual is None else str(sequencia_atual),
+            key="sequencia-alerta-configuravel",
+        )
+        if st.button("Salvar metas e limites", key="salvar-metas-alertas"):
+            try:
+                meta_nova = float(meta_texto) if meta_texto.strip() else None
+                sequencia_nova = (
+                    int(sequencia_texto) if sequencia_texto.strip() else None
+                )
+                salvar_metas_alertas(meta_nova, sequencia_nova)
+            except (OSError, sqlite3.Error, ValueError) as erro:
+                st.error(f"Não foi possível salvar as metas: {erro}")
+            else:
+                st.success("Metas e limites dos alertas atualizados.")
+                st.rerun()
+
     st.subheader("Cadastrar scrim")
     st.caption(
         "Registre aqui o resultado do treino por mapa. O SIGE salva os dados em "
         "data/raw/scrims.csv e atualiza os indicadores locais."
     )
-    mapas_disponiveis = ["Ascent", "Bind", "Breeze", "Fracture", "Haven", "Icebox", "Lotus", "Pearl", "Split", "Sunset", "Abyss"]
+    with st.expander("Importar scrims de um CSV"):
+        arquivo_scrims = st.file_uploader(
+            "Selecione um CSV com os campos do modelo de scrims",
+            type=["csv"],
+            key="importar-scrims-csv",
+        )
+        if arquivo_scrims and st.button(
+            "Validar e importar", key="confirmar-importacao-scrims"
+        ):
+            try:
+                combinados = importar_scrims_csv(arquivo_scrims.getvalue())
+                apelidos_importacao = (
+                    pd.read_csv(CAMINHO_APELIDOS)
+                    if CAMINHO_APELIDOS.is_file()
+                    else None
+                )
+                _atualizar_resumos_scrims(combinados, apelidos_importacao)
+            except (
+                OSError,
+                UnicodeDecodeError,
+                pd.errors.EmptyDataError,
+                pd.errors.ParserError,
+                requests.RequestException,
+                RuntimeError,
+                sqlite3.Error,
+                ValueError,
+            ) as erro:
+                st.error(f"Não foi possível importar o CSV: {erro}")
+            else:
+                st.success(
+                    f"{len(combinados)} scrim(ns) salvas; auditoria e indicadores atualizados."
+                )
+                st.rerun()
+
     try:
         catalogo_agentes = carregar_agentes_valorant()
     except (requests.RequestException, ValueError, KeyError) as erro:
@@ -1941,7 +3174,7 @@ def _renderizar_scrims() -> None:
             adversario = st.text_input("Equipe adversária")
         with c2:
             hora_scrim = st.time_input("Horário", value=datetime.now().time().replace(second=0, microsecond=0))
-            mapa_scrim = st.selectbox("Mapa", mapas_disponiveis)
+            mapa_scrim = st.selectbox("Mapa", MAPAS_DISPONIVEIS)
         with c3:
             placar_nosso = st.number_input("Placar da sua equipe", min_value=0, max_value=30, value=13, step=1)
             placar_adv = st.number_input("Placar adversário", min_value=0, max_value=30, value=8, step=1)
@@ -1959,6 +3192,44 @@ def _renderizar_scrims() -> None:
         rounds_defesa_nosso = r2.number_input("Nossa defesa", min_value=0, max_value=30, value=6, step=1)
         rounds_ataque_adv = r3.number_input("Ataque adversário", min_value=0, max_value=30, value=4, step=1)
         rounds_defesa_adv = r4.number_input("Defesa adversária", min_value=0, max_value=30, value=4, step=1)
+        estatisticas_jogadores = []
+        if time_ficticio["jogadores"]:
+            st.markdown("### Estatísticas individuais do nosso time (por mapa)")
+            for jogador in time_ficticio["jogadores"]:
+                chave_jogador = hashlib.sha1(
+                    jogador.encode("utf-8")
+                ).hexdigest()[:10]
+                st.caption(f"**{jogador}**")
+                abates_col, mortes_col, hs_col = st.columns(3)
+                estatisticas_jogadores.append(
+                    {
+                        "jogador": jogador,
+                        "abates": abates_col.number_input(
+                            f"Abates · {jogador}",
+                            min_value=0,
+                            value=0,
+                            step=1,
+                            key=f"scrim-abates-{chave_jogador}",
+                        ),
+                        "mortes": mortes_col.number_input(
+                            f"Mortes · {jogador}",
+                            min_value=0,
+                            value=0,
+                            step=1,
+                            key=f"scrim-mortes-{chave_jogador}",
+                        ),
+                        "hs_pct": hs_col.number_input(
+                            f"HS% · {jogador}",
+                            min_value=0.0,
+                            max_value=100.0,
+                            value=0.0,
+                            step=0.1,
+                            key=f"scrim-hs-{chave_jogador}",
+                        ),
+                    }
+                )
+        else:
+            st.info("Cadastre o time fictício e o elenco para registrar estatísticas individuais.")
         enviar_scrim = st.form_submit_button("Salvar scrim e atualizar indicadores", type="primary", use_container_width=True)
     if enviar_scrim:
         if not adversario.strip():
@@ -1983,9 +3254,14 @@ def _renderizar_scrims() -> None:
             }
             try:
                 scrims_salvas = _registrar_scrim_no_csv(registro)
+                if estatisticas_jogadores:
+                    salvar_estatisticas_scrim(
+                        registro["id_scrim"],
+                        estatisticas_jogadores,
+                    )
                 apelidos_salvos = pd.read_csv(CAMINHO_APELIDOS) if CAMINHO_APELIDOS.is_file() else None
-                atualizar_resumos_sqlite(scrims_salvas, apelidos_salvos)
-            except (OSError, UnicodeDecodeError, pd.errors.ParserError, sqlite3.Error, ValueError) as erro:
+                _atualizar_resumos_scrims(scrims_salvas, apelidos_salvos)
+            except (OSError, UnicodeDecodeError, pd.errors.ParserError, requests.RequestException, RuntimeError, sqlite3.Error, ValueError) as erro:
                 st.error(f"Não foi possível salvar a scrim: {erro}")
             else:
                 st.success("Scrim salva no CSV e indicadores atualizados.")
@@ -1993,7 +3269,9 @@ def _renderizar_scrims() -> None:
 
     st.divider()
     st.subheader("Desempenho em scrims")
-    st.caption("Últimos 30 dias · amostra suficiente a partir de 5 scrims.")
+    st.caption(
+        f"Últimos 30 dias · amostra suficiente a partir de {minimo_salvo} scrims."
+    )
 
     scrims: pd.DataFrame | None = None
     apelidos: pd.DataFrame | None = None
@@ -2015,6 +3293,114 @@ def _renderizar_scrims() -> None:
             "Crie-o a partir do modelo CSV e preencha os scrims."
         )
 
+    if scrims is not None and not scrims.empty:
+        with st.expander("Consultar estatísticas individuais do time fictício"):
+            registros_scrim = scrims.sort_values(
+                "data_hora", ascending=False
+            ).to_dict("records")
+            opcoes_scrim = {
+                str(registro["id_scrim"]): (
+                    f"{registro['data_hora']} · {registro['mapa']} · "
+                    f"{registro['adversario']}"
+                )
+                for registro in registros_scrim
+            }
+            id_escolhido = st.selectbox(
+                "Scrim/mapa",
+                list(opcoes_scrim),
+                format_func=opcoes_scrim.get,
+                key="consultar-estatisticas-jogador-scrim",
+            )
+            try:
+                estatisticas_salvas = carregar_estatisticas_scrim(id_escolhido)
+            except (OSError, sqlite3.Error) as erro:
+                st.error(f"Não foi possível carregar as estatísticas individuais: {erro}")
+            else:
+                if estatisticas_salvas:
+                    st.dataframe(
+                        pd.DataFrame(estatisticas_salvas),
+                        use_container_width=True,
+                        hide_index=True,
+                        column_config={
+                            "HS (%)": st.column_config.NumberColumn(format="%.1f%%")
+                        },
+                    )
+                else:
+                    st.info("Ainda não há estatísticas individuais salvas para este mapa.")
+
+    if scrims is not None and not scrims.empty:
+        try:
+            adversarios = (
+                preparar_scrims(scrims, apelidos)["adversario_padronizado"]
+                .dropna()
+                .astype(str)
+                .drop_duplicates()
+                .tolist()
+            )
+            mapeamentos = carregar_mapeamentos_adversarios()
+        except (OSError, sqlite3.Error, ValueError) as erro:
+            adversarios = []
+            mapeamentos = {}
+            st.error(f"Não foi possível carregar os vínculos de adversários: {erro}")
+        with st.expander("Vincular adversários aos times oficiais da API"):
+            st.caption(
+                "Escolha o resultado correto do VLR.gg para cada adversário. "
+                "O SIGE não associa nomes automaticamente."
+            )
+            for adversario_oficial in adversarios:
+                chave = hashlib.sha1(adversario_oficial.encode()).hexdigest()[:10]
+                equipe_vinculada = mapeamentos.get(adversario_oficial)
+                with st.expander(adversario_oficial):
+                    if equipe_vinculada:
+                        st.caption(
+                            f"Vinculado a {equipe_vinculada['name']} "
+                            f"(ID {equipe_vinculada['id']})."
+                        )
+                    consulta = st.text_input(
+                        "Buscar no VLR.gg",
+                        value=adversario_oficial,
+                        key=f"busca-adversario-{chave}",
+                    )
+                    if st.button(
+                        "Buscar correspondências",
+                        key=f"buscar-adversario-{chave}",
+                        disabled=len(consulta.strip()) < 2,
+                    ):
+                        try:
+                            st.session_state[f"resultados-adversario-{chave}"] = (
+                                buscar_equipes(API_BASE_URL, consulta)
+                            )
+                        except (requests.RequestException, ValueError) as erro:
+                            st.error(f"Falha ao buscar {adversario_oficial}: {erro}")
+                    resultados = st.session_state.get(
+                        f"resultados-adversario-{chave}", []
+                    )
+                    if resultados:
+                        escolhida = st.selectbox(
+                            "Selecione o time correspondente",
+                            resultados,
+                            format_func=formatar_identidade_equipe,
+                            key=f"selecionar-adversario-{chave}",
+                        )
+                        if st.button(
+                            "Salvar vínculo",
+                            key=f"salvar-adversario-{chave}",
+                        ):
+                            try:
+                                salvar_mapeamento_adversario(
+                                    adversario_oficial, escolhida
+                                )
+                            except (OSError, sqlite3.Error, ValueError) as erro:
+                                st.error(
+                                    f"Não foi possível salvar o vínculo: {erro}"
+                                )
+                            else:
+                                st.success(
+                                    f"{adversario_oficial} vinculado a "
+                                    f"{formatar_identidade_equipe(escolhida)}."
+                                )
+                                st.rerun()
+
     if scrims is not None and scrims.empty:
         st.info("O CSV de scrims ainda não tem registros.")
     botao_desabilitado = scrims is None or scrims.empty
@@ -2024,8 +3410,8 @@ def _renderizar_scrims() -> None:
         key="atualizar-indicadores-scrims",
     ):
         try:
-            atualizar_resumos_sqlite(scrims, apelidos)
-        except (OSError, sqlite3.Error, ValueError) as erro:
+            _atualizar_resumos_scrims(scrims, apelidos)
+        except (OSError, requests.RequestException, RuntimeError, sqlite3.Error, ValueError) as erro:
             st.error(f"Não foi possível atualizar os indicadores de scrims: {erro}")
         else:
             st.success("Indicadores de scrims atualizados.")
@@ -2041,6 +3427,66 @@ def _renderizar_scrims() -> None:
             "Preencha os CSVs e atualize os indicadores para gerar os resumos locais."
         )
         return
+
+    filtros = {
+        "data_inicio": date.today() - timedelta(days=29),
+        "data_fim": date.today(),
+        "mapa": None,
+        "adversario": None,
+        "agente": None,
+        "lado_inicial": None,
+    }
+    if scrims is not None and not scrims.empty:
+        try:
+            resumos, filtros = _renderizar_filtros_combinados(
+                scrims,
+                apelidos,
+                resumos,
+                minimo_salvo,
+            )
+        except (KeyError, TypeError, ValueError) as erro:
+            st.error(f"Não foi possível preparar os filtros combinados: {erro}")
+        else:
+            st.caption(
+                f"Período dos indicadores: {filtros['data_inicio']} a "
+                f"{filtros['data_fim']}."
+            )
+
+    auditoria = resumos.get("auditoria_scrims", pd.DataFrame())
+    with st.expander("Auditoria de qualidade dos scrims"):
+        if auditoria.empty:
+            st.info("A auditoria será gerada ao atualizar os indicadores.")
+        else:
+            st.dataframe(
+                auditoria.drop(columns=["origem_json"], errors="ignore"),
+                use_container_width=True,
+                hide_index=True,
+            )
+            st.caption(
+                "A trilha mantém o registro original em origem_json para "
+                "rastreabilidade dos dados usados."
+            )
+
+    try:
+        alertas = gerar_alertas(
+            resumos,
+            minimo_amostra=minimo_salvo,
+            meta_aproveitamento_pct=metas_alertas["meta_aproveitamento_pct"],
+            minimo_sequencia_vitorias=metas_alertas[
+                "minimo_sequencia_vitorias"
+            ],
+            mapas_disponiveis=MAPAS_DISPONIVEIS,
+        )
+    except (TypeError, ValueError) as erro:
+        st.error(f"Não foi possível calcular os alertas: {erro}")
+    else:
+        with st.expander("Alertas A1–A4"):
+            if alertas.empty:
+                st.info(
+                    "Nenhum alerta ativo. A1 e A3 dependem de metas configuradas."
+                )
+            else:
+                st.dataframe(alertas, use_container_width=True, hide_index=True)
 
     sequencia = resumos.get("resumo_i05", pd.DataFrame())
     with st.expander("Sequência recente"):
@@ -2097,13 +3543,25 @@ def _renderizar_scrims() -> None:
         ("resumo_i02", "Saldo médio de rounds por mapa", "ids_origem"),
         ("resumo_i03", "Aproveitamento de rounds por lado", "ids_origem"),
         ("resumo_i04", "Aproveitamento por agente", "ids_origem"),
+        ("resumo_i07", "Aproveitamento contra equipes de ranking superior", "ids_origem"),
+        ("resumo_i08", "Forma recente do adversário", "ids_origem"),
+        ("resumo_i09", "Mapas mais jogados pelo adversário", "ids_origem"),
         ("resumo_i10", "Cobertura de treino por mapa", "ids_mapa"),
+        ("resumo_i11", "Notícias recentes do adversário", "ids_origem"),
     ):
         _renderizar_tabela_resumo(
             titulo,
             resumos.get(tabela, pd.DataFrame()),
             scrims,
             coluna_ids,
+        )
+    with st.expander("Relatórios e simulação"):
+        _renderizar_relatorios(
+            resumos,
+            scrims if scrims is not None else pd.DataFrame(),
+            apelidos,
+            metas_alertas["meta_aproveitamento_pct"],
+            minimo_salvo,
         )
 
 
@@ -2130,7 +3588,7 @@ def main() -> None:
     st.caption("Dados consultados na API vlrggapi a partir do VLR.gg.")
     modo = st.radio(
         "Navegação principal",
-        ["Equipes", "Jogadores"],
+        ["Equipes", "Jogadores", "Scrims"],
         horizontal=True,
         label_visibility="collapsed",
         key="modo-navegacao",
@@ -2138,6 +3596,9 @@ def main() -> None:
     )
     if modo == "Jogadores":
         _renderizar_jogadores_global()
+        return
+    if modo == "Scrims":
+        _renderizar_scrims()
         return
 
     secao = st.radio(
@@ -2147,18 +3608,12 @@ def main() -> None:
             "Elenco",
             "Estatísticas",
             "Partidas",
-            "Scrims",
-            "Notícias",
             "Transferências",
         ],
         horizontal=True,
         label_visibility="collapsed",
         key="secao-equipe",
     )
-
-    if secao == "Scrims":
-        _renderizar_scrims()
-        return
 
     with st.sidebar:
         st.header("Equipe")

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 from collections.abc import Iterable
 from datetime import date, datetime
 from pathlib import Path
@@ -683,6 +685,293 @@ def calcular_i10_cobertura_treino(
     return pd.DataFrame(linhas, columns=colunas)
 
 
+def calcular_i07_aproveitamento_contra_superior(
+    df_scrims: pd.DataFrame,
+    rankings: pd.DataFrame,
+    equipe_referencia: str,
+    periodo_dias: int = 30,
+    minimo_amostra: int = 5,
+    data_fim: str | date | datetime | pd.Timestamp | None = None,
+    apelidos: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    """Calcula aproveitamento apenas contra equipes acima no ranking regional."""
+    _validar_colunas(rankings, ("rank", "team"), "rankings")
+    if not equipe_referencia.strip():
+        raise ValueError("equipe_referencia não pode estar vazia.")
+    mapa_apelidos = _mapa_apelidos(apelidos)
+
+    def nome_padronizado(valor: object) -> str:
+        chave = _chave_texto(valor)
+        if chave is None:
+            return ""
+        return mapa_apelidos.get(chave, str(valor).strip())
+
+    ranking_limpo = rankings[["rank", "team"]].copy()
+    ranking_limpo["team_padronizado"] = ranking_limpo["team"].map(nome_padronizado)
+    ranking_limpo["posicao"] = pd.to_numeric(
+        ranking_limpo["rank"].astype(str).str.replace("#", "", regex=False),
+        errors="coerce",
+    )
+    ranking_limpo = ranking_limpo.dropna(subset=["posicao"])
+    posicoes = ranking_limpo.set_index("team_padronizado")["posicao"].to_dict()
+    referencia = nome_padronizado(equipe_referencia)
+    if referencia not in posicoes:
+        raise ValueError(
+            f"A equipe '{equipe_referencia}' não foi encontrada no ranking fornecido."
+        )
+    rank_referencia = float(posicoes[referencia])
+
+    inicio, fim = _parametros_periodo(periodo_dias, minimo_amostra, data_fim)
+    periodo = _dentro_do_periodo(
+        _validos(df_scrims, apelidos), inicio, fim
+    )
+    periodo["rank_adversario"] = periodo["adversario_padronizado"].map(
+        lambda nome: posicoes.get(nome_padronizado(nome))
+    )
+    superiores = periodo.loc[periodo["rank_adversario"] < rank_referencia]
+    colunas = [
+        "adversario",
+        "mapa",
+        "rank_adversario",
+        "rank_referencia",
+        "periodo_inicio",
+        "periodo_fim",
+        "scrims",
+        "vitorias",
+        "aproveitamento_pct",
+        "status_amostra",
+        "ids_origem",
+    ]
+    linhas = []
+    for (adversario, mapa), grupo in superiores.groupby(
+        ["adversario_padronizado", "mapa"], dropna=False, sort=False
+    ):
+        linhas.append(
+            {
+                "adversario": adversario,
+                "mapa": mapa,
+                "rank_adversario": int(grupo["rank_adversario"].iloc[0]),
+                "rank_referencia": int(rank_referencia),
+                "periodo_inicio": inicio,
+                "periodo_fim": fim,
+                "scrims": len(grupo),
+                "vitorias": int(grupo["vitoria"].sum()),
+                "aproveitamento_pct": float(grupo["vitoria"].mean() * 100),
+                "status_amostra": _status_amostra(len(grupo), minimo_amostra),
+                "ids_origem": _ids(grupo),
+            }
+        )
+    return pd.DataFrame(linhas, columns=colunas)
+
+
+def calcular_i08_forma_recente_adversario(
+    partidas: pd.DataFrame,
+    adversario: str,
+    minimo_amostra: int = 5,
+) -> pd.DataFrame:
+    """Calcula a forma nas cinco partidas oficiais mais recentes do adversário."""
+    _validar_colunas(partidas, ("match_id", "date", "result"), "partidas oficiais")
+    if minimo_amostra < 1:
+        raise ValueError("minimo_amostra precisa ser maior que zero.")
+    if not adversario.strip():
+        raise ValueError("adversario não pode estar vazio.")
+
+    historico = partidas.copy()
+    historico["data_partida"] = pd.to_datetime(
+        historico["date"], format="mixed", errors="coerce"
+    )
+    historico["resultado_normalizado"] = (
+        historico["result"].astype(str).str.strip().str.casefold()
+    )
+    historico = historico.loc[
+        historico["data_partida"].notna()
+        & historico["resultado_normalizado"].isin({"win", "loss"})
+    ].sort_values("data_partida", ascending=False, kind="stable")
+    recentes = historico.head(5).copy()
+    vitorias = int(recentes["resultado_normalizado"].eq("win").sum())
+    sequencia_vitorias = 0
+    for resultado in recentes["resultado_normalizado"]:
+        if resultado != "win":
+            break
+        sequencia_vitorias += 1
+    completa = len(recentes) == 5
+    suficiente = len(recentes) >= minimo_amostra and completa
+    eventos = (
+        recentes["event"].dropna().astype(str).str.strip().drop_duplicates().tolist()
+        if "event" in recentes.columns
+        else []
+    )
+    return pd.DataFrame(
+        [
+            {
+                "adversario": adversario,
+                "eventos": eventos,
+                "partidas_consideradas": len(recentes),
+                "vitorias": vitorias,
+                "sequencia_vitorias": sequencia_vitorias,
+                "forma_pct": vitorias / 5 * 100 if suficiente else float("nan"),
+                "status_amostra": (
+                    "suficiente" if suficiente else "amostra insuficiente"
+                ),
+                "ids_origem": recentes["match_id"].astype(str).tolist(),
+                "origens_json": json.dumps(
+                    recentes[["match_id", "date", "result"]].to_dict("records"),
+                    ensure_ascii=False,
+                    default=str,
+                ),
+            }
+        ]
+    )
+
+
+def calcular_i09_mapas_mais_jogados_adversario(
+    mapas_partidas: pd.DataFrame,
+    adversario: str,
+    team_id: str | None = None,
+) -> pd.DataFrame:
+    """Conta mapas por partida detalhada ou pelo resumo oficial da equipe."""
+    if not adversario.strip():
+        raise ValueError("adversario não pode estar vazio.")
+    colunas = ["adversario", "mapa", "partidas", "ids_origem", "fonte_origem"]
+    linhas = []
+    if {"match_id", "map_name"}.issubset(mapas_partidas.columns):
+        mapas = mapas_partidas.copy()
+        mapas["map_name"] = mapas["map_name"].astype(str).str.strip()
+        mapas = mapas.loc[mapas["map_name"].ne("") & mapas["map_name"].ne("nan")]
+        for mapa, grupo in mapas.groupby("map_name", sort=False):
+            ids = grupo["match_id"].astype(str).tolist()
+            linhas.append(
+                {
+                    "adversario": adversario,
+                    "mapa": mapa,
+                    "partidas": len(grupo),
+                    "ids_origem": ids,
+                    "fonte_origem": ", ".join(
+                        f"/v2/match/{match_id}/details" for match_id in ids
+                    ),
+                    "origens_json": json.dumps(
+                        grupo.to_dict("records"), ensure_ascii=False, default=str
+                    ),
+                }
+            )
+    else:
+        _validar_colunas(
+            mapas_partidas, ("map", "games"), "estatísticas de mapa do adversário"
+        )
+        if not team_id or not str(team_id).isdigit():
+            raise ValueError("team_id é obrigatório para rastrear estatísticas agregadas.")
+        for _, linha in mapas_partidas.iterrows():
+            mapa = str(linha["map"]).strip()
+            jogos = pd.to_numeric(linha["games"], errors="coerce")
+            if not mapa or mapa.casefold() == "nan" or pd.isna(jogos) or jogos <= 0:
+                continue
+            linhas.append(
+                {
+                    "adversario": adversario,
+                    "mapa": mapa,
+                    "partidas": int(jogos),
+                    "ids_origem": [f"team:{team_id}"],
+                    "fonte_origem": f"/v2/team/{team_id}/stats",
+                    "origens_json": json.dumps(
+                        linha.to_dict(), ensure_ascii=False, default=str
+                    ),
+                }
+            )
+    return pd.DataFrame(linhas, columns=colunas)
+
+
+def calcular_i11_noticias_recentes_adversario(
+    noticias: pd.DataFrame,
+    adversario: str,
+    apelidos: pd.DataFrame | None = None,
+    periodo_dias: int = 7,
+    data_fim: str | date | datetime | pd.Timestamp | None = None,
+) -> pd.DataFrame:
+    """Conta notícias recentes que mencionam o adversário no título ou texto."""
+    _validar_colunas(
+        noticias,
+        ("title", "description", "date", "url_path"),
+        "notícias oficiais",
+    )
+    if not adversario.strip():
+        raise ValueError("adversario não pode estar vazio.")
+    if periodo_dias < 1:
+        raise ValueError("periodo_dias precisa ser maior que zero.")
+    fim = pd.Timestamp.now() if data_fim is None else pd.Timestamp(data_fim)
+    if fim.tzinfo is not None:
+        fim = fim.tz_convert("UTC").tz_localize(None)
+    inicio = fim - pd.Timedelta(days=periodo_dias)
+
+    nomes = {adversario.strip()}
+    if apelidos is not None:
+        _validar_colunas(apelidos, ("apelido", "nome_padronizado"), "apelidos")
+        for apelido, padronizado in apelidos[
+            ["apelido", "nome_padronizado"]
+        ].itertuples(index=False, name=None):
+            if _chave_texto(padronizado) == _chave_texto(adversario):
+                nomes.add(str(apelido).strip())
+    padroes = [
+        re.compile(rf"(?<!\w){re.escape(nome)}(?!\w)", re.IGNORECASE)
+        for nome in nomes
+        if nome
+    ]
+
+    def converter_data(valor: object) -> pd.Timestamp:
+        texto = str(valor).strip()
+        relativo = re.fullmatch(
+            r"(?:(\d+)\s+)?(minute|hour|day|week|month|year)s?\s+ago",
+            texto.casefold(),
+        )
+        if relativo:
+            quantidade = int(relativo.group(1) or "1")
+            dias_por_unidade = {
+                "minute": 1 / 1440,
+                "hour": 1 / 24,
+                "day": 1,
+                "week": 7,
+                "month": 30,
+                "year": 365,
+            }
+            return fim - pd.Timedelta(
+                days=quantidade * dias_por_unidade[relativo.group(2)]
+            )
+        if texto.casefold() == "today":
+            return fim
+        if texto.casefold() == "yesterday":
+            return fim - pd.Timedelta(days=1)
+        data = pd.to_datetime(texto, errors="coerce")
+        if pd.notna(data) and data.tzinfo is not None:
+            data = data.tz_convert("UTC").tz_localize(None)
+        return data
+
+    linhas = []
+    for _, noticia in noticias.iterrows():
+        data_noticia = converter_data(noticia["date"])
+        if pd.isna(data_noticia) or not inicio <= data_noticia <= fim:
+            continue
+        texto = f"{noticia['title']} {noticia['description']}"
+        if not any(padrao.search(texto) for padrao in padroes):
+            continue
+        linhas.append(
+            {
+                "url_path": str(noticia["url_path"]),
+                "title": noticia["title"],
+                "description": noticia["description"],
+                "date": noticia["date"],
+            }
+        )
+    return pd.DataFrame(
+        [
+            {
+                "adversario": adversario,
+                "noticias_7_dias": len(linhas),
+                "ids_origem": [linha["url_path"] for linha in linhas],
+                "origens_json": json.dumps(linhas, ensure_ascii=False, default=str),
+            }
+        ]
+    )
+
+
 def atualizar_resumos_sqlite(
     df_scrims: pd.DataFrame,
     apelidos: pd.DataFrame | None = None,
@@ -690,6 +979,11 @@ def atualizar_resumos_sqlite(
     minimo_amostra: int = 5,
     data_fim: str | date | datetime | pd.Timestamp | None = None,
     caminho_banco: str | Path = CAMINHO_BANCO_PADRAO,
+    rankings: pd.DataFrame | None = None,
+    equipe_referencia: str | None = None,
+    historicos_adversarios: dict[str, pd.DataFrame] | None = None,
+    estatisticas_adversarios: dict[str, tuple[str, pd.DataFrame]] | None = None,
+    noticias_adversarios: dict[str, pd.DataFrame] | None = None,
 ) -> dict[str, pd.DataFrame]:
     """Calcula os indicadores e substitui suas tabelas-resumo no SQLite."""
     funcoes = {
@@ -711,12 +1005,128 @@ def atualizar_resumos_sqlite(
         )
         for nome, funcao in funcoes.items()
     }
+    if rankings is not None or equipe_referencia is not None:
+        if rankings is None or equipe_referencia is None:
+            raise ValueError(
+                "rankings e equipe_referencia precisam ser informados juntos."
+            )
+        resumos["resumo_i07"] = calcular_i07_aproveitamento_contra_superior(
+            df_scrims,
+            rankings,
+            equipe_referencia,
+            periodo_dias=periodo_dias,
+            minimo_amostra=minimo_amostra,
+            data_fim=data_fim,
+            apelidos=apelidos,
+        )
+    if historicos_adversarios is not None:
+        resumos["resumo_i08"] = pd.concat(
+            [
+                calcular_i08_forma_recente_adversario(historico, adversario)
+                for adversario, historico in historicos_adversarios.items()
+            ],
+            ignore_index=True,
+        ) if historicos_adversarios else pd.DataFrame(
+            columns=[
+                "adversario",
+                "eventos",
+                "partidas_consideradas",
+                "vitorias",
+                "sequencia_vitorias",
+                "forma_pct",
+                "status_amostra",
+                "ids_origem",
+                "origens_json",
+            ]
+        )
+    if estatisticas_adversarios is not None:
+        resumos["resumo_i09"] = pd.concat(
+            [
+                calcular_i09_mapas_mais_jogados_adversario(
+                    estatisticas,
+                    adversario,
+                    team_id,
+                )
+                for adversario, (team_id, estatisticas) in estatisticas_adversarios.items()
+            ],
+            ignore_index=True,
+        ) if estatisticas_adversarios else pd.DataFrame(
+            columns=[
+                "adversario",
+                "mapa",
+                "partidas",
+                "ids_origem",
+                "fonte_origem",
+                "origens_json",
+            ]
+        )
+    if noticias_adversarios is not None:
+        resumos["resumo_i11"] = pd.concat(
+            [
+                calcular_i11_noticias_recentes_adversario(
+                    noticias,
+                    adversario,
+                    apelidos=apelidos,
+                    data_fim=data_fim,
+                )
+                for adversario, noticias in noticias_adversarios.items()
+            ],
+            ignore_index=True,
+        ) if noticias_adversarios else pd.DataFrame(
+            columns=["adversario", "noticias_7_dias", "ids_origem", "origens_json"]
+        )
 
     caminho = Path(caminho_banco)
     caminho.parent.mkdir(parents=True, exist_ok=True)
     engine = create_engine(URL.create("sqlite", database=str(caminho)))
     try:
         with engine.begin() as conexao:
+            trilha = preparar_scrims(df_scrims, apelidos)
+            auditoria = []
+            for _, linha in trilha.iterrows():
+                status = (
+                    "placar inválido"
+                    if not linha["placar_valido"]
+                    else "duplicado"
+                    if linha["duplicado"]
+                    else "válido"
+                )
+                motivos = []
+                if pd.notna(linha["motivo_placar"]) and linha["motivo_placar"]:
+                    motivos.append(str(linha["motivo_placar"]))
+                if linha["duplicado"]:
+                    motivos.append("duplicata conforme RN06")
+                origem = json.dumps(
+                    linha.to_dict(), ensure_ascii=False, default=str, sort_keys=True
+                )
+                chave = hashlib.sha256(
+                    f"{linha['id_scrim']}|{status}|{origem}".encode()
+                ).hexdigest()
+                auditoria.append(
+                    {
+                        "id_auditoria": chave,
+                        "id_scrim": str(linha["id_scrim"]),
+                        "status": status,
+                        "motivo": "; ".join(motivos) or None,
+                        "origem_json": origem,
+                    }
+                )
+            auditoria_df = pd.DataFrame(auditoria)
+            if not auditoria_df.empty:
+                if inspect(conexao).has_table("auditoria_scrims"):
+                    existentes = pd.read_sql_query(
+                        "SELECT id_auditoria FROM auditoria_scrims", conexao
+                    )["id_auditoria"]
+                    auditoria_df = auditoria_df[
+                        ~auditoria_df["id_auditoria"].isin(existentes)
+                    ]
+                if not auditoria_df.empty:
+                    auditoria_df.to_sql(
+                        "auditoria_scrims",
+                        con=conexao,
+                        if_exists="append",
+                        index=False,
+                    )
             for nome, resumo in resumos.items():
                 persistivel = resumo.copy()
                 for coluna in persistivel.columns:
