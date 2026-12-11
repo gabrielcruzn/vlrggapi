@@ -2,16 +2,37 @@
 
 from __future__ import annotations
 
+import json
 import os
+import sqlite3
 from datetime import datetime
 from html import escape
+from pathlib import Path
 from urllib.parse import urlparse
 
+import pandas as pd
 import requests
 import streamlit as st
 
+from src.transform import (
+    CAMINHO_BANCO_PADRAO,
+    atualizar_resumos_sqlite,
+    obter_origens,
+)
+
 API_BASE_URL = os.getenv("VLRGGAPI_BASE_URL", "http://127.0.0.1:3001").rstrip("/")
 TIMEOUT_SECONDS = 30
+DIRETORIO_DADOS = Path(__file__).resolve().parents[1] / "data"
+CAMINHO_SCRIMS = DIRETORIO_DADOS / "raw" / "scrims.csv"
+CAMINHO_APELIDOS = DIRETORIO_DADOS / "raw" / "apelidos_equipes.csv"
+TABELAS_RESUMO = (
+    "resumo_i01",
+    "resumo_i02",
+    "resumo_i04",
+    "resumo_i05",
+    "resumo_i06",
+    "resumo_i10",
+)
 
 
 def extrair_segmentos(resposta: object) -> list[dict]:
@@ -128,6 +149,74 @@ def link_http_valido(valor: object) -> str | None:
     if urlparse(endereco).scheme not in {"http", "https"}:
         return None
     return endereco
+
+
+def preparar_estatisticas_mapa(segmentos: list[dict]) -> pd.DataFrame:
+    """Valida e seleciona os campos de estatísticas por mapa retornados pela API."""
+    colunas_api = (
+        "map",
+        "games",
+        "wins",
+        "losses",
+        "win_pct",
+        "atk_rwin_pct",
+        "def_rwin_pct",
+    )
+    colunas_tela = {
+        "map": "Mapa",
+        "games": "Jogos",
+        "wins": "Vitórias",
+        "losses": "Derrotas",
+        "win_pct": "Aproveitamento",
+        "atk_rwin_pct": "Rounds vencidos no ataque",
+        "def_rwin_pct": "Rounds vencidos na defesa",
+    }
+    if not segmentos:
+        return pd.DataFrame(columns=list(colunas_tela.values()))
+    dados = pd.DataFrame(segmentos)
+    faltantes = [coluna for coluna in colunas_api if coluna not in dados.columns]
+    if faltantes:
+        raise ValueError(
+            "A API não retornou os campos de estatísticas esperados: "
+            + ", ".join(faltantes)
+        )
+    return dados.loc[:, list(colunas_api)].rename(columns=colunas_tela)
+
+
+def extrair_ids_origem(valor: object) -> list[str]:
+    """Lê a lista de IDs de origem armazenada em JSON no SQLite."""
+    if isinstance(valor, (list, tuple)):
+        return [str(item) for item in valor]
+    if not isinstance(valor, str) or not valor.strip():
+        return []
+    try:
+        ids = json.loads(valor)
+    except json.JSONDecodeError as erro:
+        raise ValueError("A lista de IDs de origem no SQLite não é JSON válido.") from erro
+    if not isinstance(ids, list):
+        raise ValueError("A lista de IDs de origem no SQLite tem formato inválido.")
+    return [str(item) for item in ids]
+
+
+def carregar_resumos_sqlite(
+    caminho_banco: str | Path = CAMINHO_BANCO_PADRAO,
+) -> dict[str, pd.DataFrame]:
+    """Lê os resumos já calculados, sem recalcular indicadores a cada acesso."""
+    caminho = Path(caminho_banco)
+    if not caminho.is_file():
+        return {}
+    with sqlite3.connect(caminho) as conexao:
+        nomes_tabelas = set(
+            pd.read_sql_query(
+                "SELECT name FROM sqlite_master WHERE type = 'table'",
+                conexao,
+            )["name"]
+        )
+        return {
+            tabela: pd.read_sql_query(f'SELECT * FROM "{tabela}"', conexao)
+            for tabela in TABELAS_RESUMO
+            if tabela in nomes_tabelas
+        }
 
 
 def _carregar_equipe(team_id: str) -> dict:
@@ -276,9 +365,228 @@ def _renderizar_partida(partida: dict, indice: int, team_id: str) -> None:
             _renderizar_mapas(team_id, partida)
 
 
+def _renderizar_origens(
+    titulo: str,
+    resumo: pd.DataFrame,
+    scrims: pd.DataFrame | None,
+    coluna_ids: str = "ids_origem",
+) -> None:
+    if scrims is None or scrims.empty or coluna_ids not in resumo.columns:
+        return
+    escolhas: dict[str, list[str]] = {}
+    for indice, linha in resumo.iterrows():
+        ids = extrair_ids_origem(linha[coluna_ids])
+        if not ids:
+            continue
+        dimensoes = [
+            f"{coluna}: {linha[coluna]}"
+            for coluna in ("mapa", "agente", "lado_inicial", "adversario")
+            if coluna in linha.index
+            and pd.notna(linha[coluna])
+            and str(linha[coluna]).strip()
+        ]
+        rotulo = " · ".join(dimensoes) or f"Grupo {indice + 1}"
+        if rotulo in escolhas:
+            rotulo = f"{rotulo} ({indice + 1})"
+        escolhas[rotulo] = ids
+    if not escolhas:
+        return
+    selecionado = st.selectbox(
+        f"Ver scrims de origem — {titulo}",
+        options=list(escolhas),
+        key=f"origens-{titulo}",
+    )
+    st.dataframe(
+        obter_origens(scrims, escolhas[selecionado]),
+        use_container_width=True,
+        hide_index=True,
+    )
+
+
+def _renderizar_tabela_resumo(
+    titulo: str,
+    resumo: pd.DataFrame,
+    scrims: pd.DataFrame | None,
+    coluna_ids: str = "ids_origem",
+) -> None:
+    with st.expander(titulo):
+        if resumo.empty:
+            st.info("Sem registros para este indicador no período.")
+            return
+        colunas_ids = [coluna for coluna in resumo if coluna.startswith("ids_")]
+        tabela = resumo.drop(columns=colunas_ids).rename(
+            columns={
+                "mapa": "Mapa",
+                "lado_inicial": "Lado inicial",
+                "adversario": "Adversário",
+                "agente": "Agente",
+                "periodo_inicio": "Início do período",
+                "periodo_fim": "Fim do período",
+                "scrims": "Scrims",
+                "vitorias": "Vitórias",
+                "aproveitamento_pct": "Aproveitamento (%)",
+                "saldo_medio_rounds": "Saldo médio de rounds",
+                "scrims_mapa": "Scrims no mapa",
+                "scrims_total": "Scrims totais",
+                "cobertura_pct": "Cobertura (%)",
+                "status_amostra": "Status da amostra",
+            }
+        )
+        st.dataframe(tabela, use_container_width=True, hide_index=True)
+        _renderizar_origens(titulo, resumo, scrims, coluna_ids)
+
+
+def _renderizar_estatisticas(team_id: str) -> None:
+    st.header("Estatísticas")
+    st.subheader("Estatísticas oficiais por mapa · VLR.gg")
+    st.caption("Dados acumulados no histórico disponível da equipe.")
+    try:
+        segmentos = requisitar_segmentos(
+            API_BASE_URL,
+            f"/v2/team/{team_id}/stats",
+        )
+        estatisticas = preparar_estatisticas_mapa(segmentos)
+    except (requests.RequestException, ValueError) as erro:
+        st.error(f"Não foi possível carregar as estatísticas do VLR.gg: {erro}")
+        estatisticas = pd.DataFrame()
+
+    if estatisticas.empty:
+        st.info("A API não encontrou estatísticas por mapa para esta equipe.")
+    else:
+        jogos = pd.to_numeric(estatisticas["Jogos"], errors="coerce").fillna(0)
+        vitorias = pd.to_numeric(estatisticas["Vitórias"], errors="coerce").fillna(0)
+        derrotas = pd.to_numeric(estatisticas["Derrotas"], errors="coerce").fillna(0)
+        total_jogos = int(jogos.sum())
+        total_vitorias = int(vitorias.sum())
+        total_derrotas = int(derrotas.sum())
+        aproveitamento = (
+            total_vitorias / total_jogos * 100 if total_jogos else 0
+        )
+        colunas = st.columns(4)
+        colunas[0].metric("Mapas", len(estatisticas))
+        colunas[1].metric("Jogos", total_jogos)
+        colunas[2].metric("Vitórias / derrotas", f"{total_vitorias} / {total_derrotas}")
+        colunas[3].metric("Aproveitamento", f"{aproveitamento:.1f}%")
+        st.dataframe(estatisticas, use_container_width=True, hide_index=True)
+
+    st.divider()
+    st.subheader("Desempenho em scrims")
+    st.caption("Últimos 30 dias · amostra suficiente a partir de 5 scrims.")
+
+    scrims: pd.DataFrame | None = None
+    apelidos: pd.DataFrame | None = None
+    if CAMINHO_SCRIMS.is_file():
+        try:
+            scrims = pd.read_csv(CAMINHO_SCRIMS)
+            if CAMINHO_APELIDOS.is_file():
+                apelidos = pd.read_csv(CAMINHO_APELIDOS)
+        except (
+            OSError,
+            UnicodeDecodeError,
+            pd.errors.EmptyDataError,
+            pd.errors.ParserError,
+        ) as erro:
+            st.error(f"Não foi possível ler os CSVs de scrims: {erro}")
+    else:
+        st.info(
+            "Arquivo data/raw/scrims.csv não encontrado. "
+            "Crie-o a partir do modelo CSV e preencha os scrims."
+        )
+
+    if scrims is not None and scrims.empty:
+        st.info("O CSV de scrims ainda não tem registros.")
+    botao_desabilitado = scrims is None or scrims.empty
+    if st.button(
+        "Atualizar indicadores de scrims",
+        disabled=botao_desabilitado,
+        key="atualizar-indicadores-scrims",
+    ):
+        try:
+            atualizar_resumos_sqlite(scrims, apelidos)
+        except (OSError, sqlite3.Error, ValueError) as erro:
+            st.error(f"Não foi possível atualizar os indicadores de scrims: {erro}")
+        else:
+            st.success("Indicadores de scrims atualizados.")
+            st.rerun()
+
+    try:
+        resumos = carregar_resumos_sqlite()
+    except sqlite3.Error as erro:
+        st.error(f"Não foi possível ler os resumos de scrims: {erro}")
+        return
+    if not resumos:
+        st.info(
+            "Preencha os CSVs e atualize os indicadores para gerar os resumos locais."
+        )
+        return
+
+    sequencia = resumos.get("resumo_i05", pd.DataFrame())
+    with st.expander("Sequência recente"):
+        if sequencia.empty:
+            st.info("Ainda não há sequência calculada.")
+        else:
+            linha = sequencia.iloc[0]
+            valor = int(linha["sequencia_atual"])
+            descricao = (
+                f"{abs(valor)} vitórias"
+                if valor > 0
+                else f"{abs(valor)} derrotas"
+                if valor < 0
+                else "Sem sequência"
+            )
+            st.metric("Sequência", descricao)
+            st.caption(
+                f"Amostra: {linha['scrims_periodo']} scrims · "
+                f"{linha['status_amostra']}"
+            )
+            _renderizar_origens("sequência recente", sequencia, scrims)
+
+    variacao = resumos.get("resumo_i06", pd.DataFrame())
+    with st.expander("Variação de aproveitamento"):
+        if variacao.empty:
+            st.info("Ainda não há variação calculada.")
+        else:
+            linha = variacao.iloc[0]
+            valor = linha["variacao_pp"]
+            percentual = "Sem dados" if pd.isna(valor) else f"{valor:+.1f} p.p."
+            colunas = st.columns(3)
+            colunas[0].metric("Variação", percentual)
+            colunas[1].metric(
+                "Período atual",
+                f"{linha['aproveitamento_atual_pct']:.1f}%"
+                if pd.notna(linha["aproveitamento_atual_pct"])
+                else "Sem dados",
+            )
+            colunas[2].metric(
+                "Período anterior",
+                f"{linha['aproveitamento_anterior_pct']:.1f}%"
+                if pd.notna(linha["aproveitamento_anterior_pct"])
+                else "Sem dados",
+            )
+            st.caption(
+                f"Amostra: {linha['status_amostra']} · "
+                f"{linha['scrims_atual']} scrims atuais e "
+                f"{linha['scrims_anterior']} anteriores"
+            )
+            _renderizar_origens("variação de aproveitamento", variacao, scrims)
+
+    for tabela, titulo, coluna_ids in (
+        ("resumo_i01", "Aproveitamento por mapa", "ids_origem"),
+        ("resumo_i02", "Saldo médio de rounds por mapa", "ids_origem"),
+        ("resumo_i04", "Aproveitamento por agente", "ids_origem"),
+        ("resumo_i10", "Cobertura de treino por mapa", "ids_mapa"),
+    ):
+        _renderizar_tabela_resumo(
+            titulo,
+            resumos.get(tabela, pd.DataFrame()),
+            scrims,
+            coluna_ids,
+        )
+
+
 def main() -> None:
     st.set_page_config(
-        page_title="Histórico de partidas · SIGE",
+        page_title="SIGE · Análise de equipe",
         page_icon="🎯",
         layout="wide",
     )
@@ -295,8 +603,15 @@ def main() -> None:
         """,
         unsafe_allow_html=True,
     )
-    st.title("Histórico de partidas")
+    st.title("SIGE · Análise de equipe")
     st.caption("Dados consultados na API vlrggapi a partir do VLR.gg.")
+    secao = st.radio(
+        "Seção da equipe",
+        ["Visão geral", "Estatísticas", "Partidas", "Notícias", "Transferências"],
+        horizontal=True,
+        label_visibility="collapsed",
+        key="secao-equipe",
+    )
 
     with st.sidebar:
         st.header("Equipe")
@@ -333,21 +648,24 @@ def main() -> None:
             st.info("Nenhuma equipe encontrada com esse nome.")
 
         team_id = str((equipe_selecionada or {}).get("id", ""))
-        status = st.radio("Status", ["Todas", "Concluídas", "Próximas"])
-        pagina = st.number_input(
-            "Página do histórico",
-            min_value=1,
-            max_value=100,
-            value=1,
-            step=1,
-            disabled=status == "Próximas",
-        )
-        st.selectbox(
-            "Escalação",
-            ["Todas"],
-            disabled=True,
-            help="O histórico disponível na API não identifica a escalação usada em cada partida.",
-        )
+        status = "Todas"
+        pagina = 1
+        if secao == "Partidas":
+            status = st.radio("Status", ["Todas", "Concluídas", "Próximas"])
+            pagina = st.number_input(
+                "Página do histórico",
+                min_value=1,
+                max_value=100,
+                value=1,
+                step=1,
+                disabled=status == "Próximas",
+            )
+            st.selectbox(
+                "Escalação",
+                ["Todas"],
+                disabled=True,
+                help="O histórico disponível na API não identifica a escalação usada em cada partida.",
+            )
         if st.button("Atualizar dados"):
             requisitar_segmentos.clear()
             buscar_equipes.clear()
@@ -360,7 +678,6 @@ def main() -> None:
 
     try:
         equipe = _carregar_equipe(team_id)
-        partidas = _carregar_partidas(team_id, status, int(pagina))
     except (requests.RequestException, ValueError) as erro:
         st.error(f"Não foi possível carregar os dados: {erro}")
         st.caption(f"API consultada: {API_BASE_URL}")
@@ -376,15 +693,19 @@ def main() -> None:
     pais = equipe.get("country_name") or equipe.get("country") or "País não informado"
     identidade.caption(f"VLR.gg · {pais}")
 
-    st.markdown(
-        "<div style='padding:.6rem 0 1rem;color:#8f9baa'>"
-        "Visão geral　　Estatísticas　　"
-        "<span style='background:#293441;padding:.45rem .8rem;border-radius:.5rem;"
-        "color:#e8edf2'>Partidas</span>　　Notícias　　Transferências"
-        "</div>",
-        unsafe_allow_html=True,
-    )
-    st.subheader("Partidas")
+    if secao == "Estatísticas":
+        _renderizar_estatisticas(team_id)
+        return
+    if secao != "Partidas":
+        st.info(f"A seção “{secao}” ainda não está disponível.")
+        return
+
+    st.header("Partidas")
+    try:
+        partidas = _carregar_partidas(team_id, status, int(pagina))
+    except (requests.RequestException, ValueError) as erro:
+        st.error(f"Não foi possível carregar as partidas: {erro}")
+        return
 
     if not partidas:
         st.info("Nenhuma partida encontrada para os filtros selecionados.")

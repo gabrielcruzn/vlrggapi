@@ -8,4 +8,5 @@ __pycache__/
 # Preserve raw captures locally, but do not commit potentially large datasets.
 data/raw/*
 !data/raw/.gitkeep
+!data/raw/*.example.csv
 

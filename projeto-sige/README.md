@@ -57,6 +57,21 @@ o painel; dentro da rede Docker, o SIGE consulta a API pelo serviço
 docker compose down
 ```
 
+## Tela de estatísticas
+
+A tela apresenta estatísticas oficiais por mapa do VLR.gg e indicadores de
+scrims dos últimos 30 dias. Para iniciar a planilha local de scrims, copie os
+modelos e preencha os registros:
+
+```powershell
+Copy-Item data\raw\scrims.example.csv data\raw\scrims.csv
+Copy-Item data\raw\apelidos_equipes.example.csv data\raw\apelidos_equipes.csv
+```
+
+Na tela **Estatísticas**, use **Atualizar indicadores de scrims** após alterar
+os CSVs. O resumo é salvo em `data/processed/sige.sqlite`; o Compose monta a
+pasta `data` para manter os CSVs e o banco entre reinicializações.
+
 ## Coletar dados
 
 Com a API em execução e o ambiente virtual do SIGE ativado, a coleta bruta

@@ -1,13 +1,18 @@
-import pytest
+import sqlite3
 
+import pandas as pd
+import pytest
 from src.app import (
+    carregar_resumos_sqlite,
     extrair_equipes_busca,
+    extrair_ids_origem,
     extrair_segmentos,
     formatar_data,
     formatar_identidade_equipe,
     link_http_valido,
     obter_nome_equipe,
     obter_placar_mapa,
+    preparar_estatisticas_mapa,
 )
 
 
@@ -60,6 +65,54 @@ def test_extrair_equipes_busca_lida_com_resultado_categorizado():
 def test_extrair_equipes_busca_rejeita_formato_invalido():
     with pytest.raises(ValueError):
         extrair_equipes_busca({"status": "success", "data": {"segments": []}})
+
+
+def test_preparar_estatisticas_mapa_seleciona_campos_reais_da_api():
+    resultado = preparar_estatisticas_mapa(
+        [
+            {
+                "map": "Bind",
+                "games": 30,
+                "wins": 15,
+                "losses": 15,
+                "win_pct": "50%",
+                "atk_rwin_pct": "54%",
+                "def_rwin_pct": "45%",
+            }
+        ]
+    )
+
+    assert resultado.iloc[0]["Mapa"] == "Bind"
+    assert resultado.iloc[0]["Jogos"] == 30
+    assert resultado.iloc[0]["Aproveitamento"] == "50%"
+    assert resultado.iloc[0]["Rounds vencidos no ataque"] == "54%"
+
+
+def test_preparar_estatisticas_mapa_explicita_campo_ausente():
+    with pytest.raises(ValueError, match="win_pct"):
+        preparar_estatisticas_mapa([{"map": "Bind"}])
+
+
+def test_extrair_ids_origem_lê_json_persistido():
+    assert extrair_ids_origem('["s1", "s2"]') == ["s1", "s2"]
+    assert extrair_ids_origem(None) == []
+    with pytest.raises(ValueError):
+        extrair_ids_origem("inválido")
+
+
+def test_carregar_resumos_sqlite_lê_tabelas_existentes(tmp_path):
+    caminho = tmp_path / "sige.sqlite"
+    with sqlite3.connect(caminho) as conexao:
+        pd.DataFrame([{"mapa": "Bind"}]).to_sql(
+            "resumo_i01",
+            conexao,
+            index=False,
+        )
+
+    resumos = carregar_resumos_sqlite(caminho)
+
+    assert list(resumos) == ["resumo_i01"]
+    assert resumos["resumo_i01"].iloc[0]["mapa"] == "Bind"
 
 
 def test_formatadores_usam_campos_disponiveis_sem_inventar_dados():
