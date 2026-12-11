@@ -57,11 +57,26 @@ o painel; dentro da rede Docker, o SIGE consulta a API pelo serviço
 docker compose down
 ```
 
-## Tela de estatísticas
+## Visão geral oficial
 
-A tela apresenta estatísticas oficiais por mapa do VLR.gg e indicadores de
-scrims dos últimos 30 dias. Para iniciar a planilha local de scrims, copie os
-modelos e preencha os registros:
+A tela inicial usa exclusivamente as estatísticas oficiais por mapa do VLR.gg.
+O filtro de lado compara o aproveitamento geral de mapas com rounds vencidos
+no ataque e na defesa. O painel individual consulta os perfis dos jogadores
+para exibir estatísticas de agentes quando a API disponibiliza esses dados.
+
+A seleção de equipe continua sendo feita pela busca na barra lateral. O painel
+oficial não usa nem mistura dados do CSV de scrims.
+
+## Cadastro de scrims
+
+O formulário de scrims permanece na tela Estatísticas. Os agentes aliados e
+adversários podem ser selecionados visualmente por retratos carregados do
+catálogo Valorant-API. O CSV mantém `agentes` para os aliados e adiciona
+`agentes_adversarios` para a composição inimiga. Os indicadores locais de
+scrims continuam usando apenas `agentes` aliados.
+
+Para iniciar a planilha local de scrims, copie os modelos e preencha os
+registros:
 
 ```powershell
 Copy-Item data\raw\scrims.example.csv data\raw\scrims.csv

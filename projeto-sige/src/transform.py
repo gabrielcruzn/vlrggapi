@@ -26,6 +26,11 @@ COLUNAS_SCRIM = (
     "agentes",
 )
 
+COLUNAS_ROUNDS_LADO = ("rounds_ataque_nosso", "rounds_defesa_nosso", "rounds_ataque_adv", "rounds_defesa_adv")
+TODOS_OS_MAPAS = "Todos os mapas"
+LADO_ATAQUE = "Ataque"
+LADO_DEFESA = "Defesa"
+
 
 def _validar_colunas(
     df: pd.DataFrame,
@@ -311,6 +316,131 @@ def calcular_i02_saldo_medio_rounds(
     return pd.DataFrame(linhas, columns=colunas)
 
 
+def _normalizar_lado_inicial(valor: object) -> str | None:
+    chave = _chave_texto(valor)
+    if chave is None:
+        return None
+    if chave.startswith(("atac", "ataq", "att", "atk")):
+        return LADO_ATAQUE
+    if chave.startswith("def"):
+        return LADO_DEFESA
+    return None
+
+
+def _validar_rounds_lado(
+    nosso: object,
+    adv: object,
+    ataque_n: object,
+    defesa_n: object,
+    ataque_a: object,
+    defesa_a: object,
+    lado_inicial: object,
+) -> tuple[bool, str | None]:
+    valores = [ataque_n, defesa_n, ataque_a, defesa_a]
+    if any(pd.isna(v) for v in valores) or pd.isna(nosso) or pd.isna(adv):
+        return False, "rounds por lado ausentes ou não numéricos"
+    nums = [float(v) for v in valores]
+    if any(v < 0 or not v.is_integer() for v in nums):
+        return False, "rounds por lado negativos ou não inteiros"
+    an, dn, aa, da = nums
+    if an + dn != float(nosso) or aa + da != float(adv):
+        return False, "rounds por lado não somam o placar"
+    jogados_atk, jogados_def = an + da, dn + aa
+    total = float(nosso) + float(adv)
+    if total > 24 and jogados_atk != jogados_def:
+        return False, "prorrogação exige o mesmo número de rounds em cada lado"
+    lado = _normalizar_lado_inicial(lado_inicial)
+    if total <= 24 and lado is not None:
+        primeiro = min(total, 12.0)
+        esperado = primeiro if lado == LADO_ATAQUE else total - primeiro
+        if jogados_atk != esperado:
+            return False, "rounds incompatíveis com o lado inicial"
+    return True, None
+
+
+def calcular_i03_rounds_por_lado(
+    df_scrims: pd.DataFrame,
+    periodo_dias: int = 30,
+    minimo_amostra: int = 5,
+    data_fim: str | date | datetime | pd.Timestamp | None = None,
+    apelidos: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    """I03: rounds vencidos no lado / rounds jogados no lado, por mapa."""
+    inicio, fim = _parametros_periodo(periodo_dias, minimo_amostra, data_fim)
+    colunas = [
+        "mapa",
+        "lado",
+        "periodo_inicio",
+        "periodo_fim",
+        "scrims",
+        "rounds_vencidos",
+        "rounds_perdidos",
+        "rounds_jogados",
+        "aproveitamento_rounds_pct",
+        "status_amostra",
+        "ids_origem",
+    ]
+    presentes = [c for c in COLUNAS_ROUNDS_LADO if c in df_scrims.columns]
+    if not presentes:
+        return pd.DataFrame(columns=colunas)
+    if len(presentes) != len(COLUNAS_ROUNDS_LADO):
+        faltam = [c for c in COLUNAS_ROUNDS_LADO if c not in presentes]
+        raise ValueError("Colunas de rounds por lado incompletas: " + ", ".join(faltam))
+    scrims = preparar_scrims(df_scrims, apelidos)
+    for c in COLUNAS_ROUNDS_LADO:
+        scrims[c] = pd.to_numeric(scrims[c], errors="coerce")
+    checks = [
+        _validar_rounds_lado(*row)
+        for row in zip(
+            scrims.placar_nosso,
+            scrims.placar_adv,
+            *(scrims[c] for c in COLUNAS_ROUNDS_LADO),
+            scrims.lado_inicial,
+        )
+    ]
+    scrims["lados_validos"] = [ok for ok, _ in checks]
+    validos = scrims.loc[scrims.placar_valido & ~scrims.duplicado & scrims.lados_validos]
+    periodo = _dentro_do_periodo(validos, inicio, fim)
+    if periodo.empty:
+        return pd.DataFrame(columns=colunas)
+    grupos = list(periodo.groupby("mapa", dropna=False, sort=False)) + [(TODOS_OS_MAPAS, periodo)]
+    linhas = []
+    for mapa, grupo in grupos:
+        dados_lados = [
+            (
+                LADO_ATAQUE,
+                grupo.rounds_ataque_nosso.sum(),
+                (grupo.rounds_ataque_nosso + grupo.rounds_defesa_adv).sum(),
+            ),
+            (
+                LADO_DEFESA,
+                grupo.rounds_defesa_nosso.sum(),
+                (grupo.rounds_defesa_nosso + grupo.rounds_ataque_adv).sum(),
+            ),
+        ]
+        for lado, vencidos, jogados in dados_lados:
+            linhas.append(
+                {
+                    "mapa": mapa,
+                    "lado": lado,
+                    "periodo_inicio": inicio,
+                    "periodo_fim": fim,
+                    "scrims": len(grupo),
+                    "rounds_vencidos": int(vencidos),
+                    "rounds_perdidos": int(jogados - vencidos),
+                    "rounds_jogados": int(jogados),
+                    "aproveitamento_rounds_pct": (
+                        float(vencidos / jogados * 100)
+                        if jogados
+                        else float("nan")
+                    ),
+                    "status_amostra": _status_amostra(len(grupo), minimo_amostra),
+                    "ids_origem": _ids(grupo),
+                }
+            )
+    return pd.DataFrame(linhas, columns=colunas)
+
+
 def _separar_agentes(valor: object) -> list[str]:
     if isinstance(valor, (list, tuple, set)):
         partes = valor
@@ -525,6 +655,7 @@ def atualizar_resumos_sqlite(
     funcoes = {
         "resumo_i01": calcular_i01_aproveitamento_por_mapa,
         "resumo_i02": calcular_i02_saldo_medio_rounds,
+        "resumo_i03": calcular_i03_rounds_por_lado,
         "resumo_i04": calcular_i04_aproveitamento_por_agente,
         "resumo_i05": calcular_i05_sequencia_atual,
         "resumo_i06": calcular_i06_variacao_aproveitamento,

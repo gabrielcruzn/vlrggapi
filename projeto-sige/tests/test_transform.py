@@ -1,11 +1,12 @@
 import sqlite3
 
 import pandas as pd
-
+import pytest
 from src.transform import (
     atualizar_resumos_sqlite,
     calcular_i01_aproveitamento_por_mapa,
     calcular_i02_saldo_medio_rounds,
+    calcular_i03_rounds_por_lado,
     calcular_i04_aproveitamento_por_agente,
     calcular_i05_sequencia_atual,
     calcular_i06_variacao_aproveitamento,
@@ -101,6 +102,98 @@ def test_i02_saldo_medio_exclui_placar_invalido_e_duplicata():
     assert ascent["status_amostra"] == "suficiente"
     assert not preparada.loc[preparada["id_scrim"] == "invalido", "placar_valido"].item()
     assert preparada.loc[preparada["id_scrim"] == "dup", "duplicado"].item()
+
+
+def test_i03_aproveitamento_por_lado_exclui_invalidos_e_duplicatas():
+    linhas = []
+    for indice in range(1, 6):
+        linhas.append(
+            {
+                **scrim(f"s{indice}", f"2026-12-0{indice}", "PRX", "Ascent", 13, 7),
+                "rounds_ataque_nosso": 7,
+                "rounds_defesa_nosso": 6,
+                "rounds_ataque_adv": 2,
+                "rounds_defesa_adv": 5,
+            }
+        )
+    linhas.extend(
+        [
+            {
+                **scrim("dup", "2026-12-05", "Paper Rex", "Ascent", 13, 7),
+                "rounds_ataque_nosso": 7,
+                "rounds_defesa_nosso": 6,
+                "rounds_ataque_adv": 2,
+                "rounds_defesa_adv": 5,
+            },
+            {
+                **scrim("placar-invalido", "2026-12-06", "PRX", "Ascent", 13, 12),
+                "rounds_ataque_nosso": 7,
+                "rounds_defesa_nosso": 6,
+                "rounds_ataque_adv": 6,
+                "rounds_defesa_adv": 6,
+            },
+            {
+                **scrim("rounds-incompativeis", "2026-12-07", "PRX", "Ascent", 13, 7),
+                "rounds_ataque_nosso": 7,
+                "rounds_defesa_nosso": 6,
+                "rounds_ataque_adv": 2,
+                "rounds_defesa_adv": 4,
+            },
+            {
+                **scrim("ot-lados-incompativeis", "2026-12-07", "PRX", "Ascent", 14, 12),
+                "rounds_ataque_nosso": 6,
+                "rounds_defesa_nosso": 8,
+                "rounds_ataque_adv": 6,
+                "rounds_defesa_adv": 6,
+            },
+            {
+                **scrim("amostra-baixa", "2026-12-06", "PRX", "Haven", 13, 7),
+                "rounds_ataque_nosso": 7,
+                "rounds_defesa_nosso": 6,
+                "rounds_ataque_adv": 2,
+                "rounds_defesa_adv": 5,
+            },
+        ]
+    )
+    df = pd.DataFrame(linhas)
+
+    resultado = calcular_i03_rounds_por_lado(
+        df, minimo_amostra=5, data_fim=FIM, apelidos=APELIDOS
+    )
+    ataque = resultado.loc[
+        (resultado["mapa"] == "Ascent") & (resultado["lado"] == "Ataque")
+    ].iloc[0]
+    defesa = resultado.loc[
+        (resultado["mapa"] == "Ascent") & (resultado["lado"] == "Defesa")
+    ].iloc[0]
+    haven = resultado.loc[
+        (resultado["mapa"] == "Haven") & (resultado["lado"] == "Ataque")
+    ].iloc[0]
+
+    # Cinco scrims válidos: ataque 35/60 = 58,33%; defesa 30/40 = 75%.
+    assert ataque["scrims"] == 5
+    assert ataque["rounds_vencidos"] == 35
+    assert ataque["rounds_jogados"] == 60
+    assert ataque["aproveitamento_rounds_pct"] == 35 / 60 * 100
+    assert defesa["rounds_vencidos"] == 30
+    assert defesa["rounds_jogados"] == 40
+    assert defesa["aproveitamento_rounds_pct"] == 75
+    assert ataque["status_amostra"] == "suficiente"
+    assert ataque["ids_origem"] == ["s1", "s2", "s3", "s4", "s5"]
+    assert haven["scrims"] == 1
+    assert haven["status_amostra"] == "amostra insuficiente"
+
+
+def test_i03_retorna_vazio_sem_colunas_opcionais_e_exige_conjunto_completo():
+    df = pd.DataFrame(
+        [scrim("s1", "2026-12-01", "PRX", "Ascent", 13, 7)]
+    )
+
+    assert calcular_i03_rounds_por_lado(df, data_fim=FIM).empty
+
+    df["rounds_ataque_nosso"] = 7
+    with pytest.raises(ValueError, match="Colunas de rounds por lado incompletas"):
+        calcular_i03_rounds_por_lado(df, data_fim=FIM)
 
 
 def test_i04_aproveitamento_por_agente_e_amostra_insuficiente():
@@ -280,6 +373,7 @@ def test_periodo_vazio_e_persistencia_dos_resumos(tmp_path):
     assert {
         "resumo_i01",
         "resumo_i02",
+        "resumo_i03",
         "resumo_i04",
         "resumo_i05",
         "resumo_i06",

@@ -12,6 +12,8 @@ Os indicadores abaixo usam `data/raw/scrims.csv` e, quando preenchido,
 | `placar_nosso`, `placar_adv` | Rounds da equipe e do adversário |
 | `lado_inicial` | Lado em que a equipe começou o mapa |
 | `agentes` | Agentes usados pela equipe, separados por `;` |
+| `rounds_ataque_nosso`, `rounds_defesa_nosso` | Rounds vencidos pela equipe em cada lado (opcional; necessários para I03) |
+| `rounds_ataque_adv`, `rounds_defesa_adv` | Rounds vencidos pelo adversário em cada lado (opcional; necessários para I03) |
 
 A tabela de apelidos contém `apelido` e `nome_padronizado`. A comparação do
 apelido ignora maiúsculas/minúsculas e espaços repetidos; sem uma linha de
@@ -47,6 +49,7 @@ mantém a ordem original das linhas para desempatar.
 | --- | --- | --- |
 | **I01 — Aproveitamento por mapa** | vitórias / scrims válidos × 100 | Scrims; mapa, período, lado inicial e adversário padronizado |
 | **I02 — Saldo médio de rounds** | média de `placar_nosso - placar_adv` | Scrims; mapa e período |
+| **I03 — Aproveitamento de rounds por lado** | rounds vencidos no lado / rounds jogados no lado × 100 | Scrims com as quatro colunas de rounds por lado; mapa e lado (Ataque/Defesa) |
 | **I04 — Aproveitamento por agente** | vitórias com o agente / scrims com o agente × 100 | Scrims; agente e mapa. Cada agente listado participa uma vez por linha |
 | **I05 — Sequência atual** | quantidade de resultados iguais consecutivos, começando pelo mais recente; positivo para vitórias, negativo para derrotas | Scrims; período selecionado |
 | **I06 — Variação de aproveitamento** | aproveitamento atual − aproveitamento anterior, em pontos percentuais | Scrims; comparação dos dois períodos |
@@ -70,9 +73,10 @@ I06 também fornece `ids_origem_atual` e `ids_origem_anterior`. Em I10,
 `ids_origem` contém o denominador (todos os scrims do período) e `ids_mapa`
 identifica os scrims do numerador.
 
-`atualizar_resumos_sqlite(...)` calcula os seis indicadores e grava/substitui
-as tabelas `resumo_i01`, `resumo_i02`, `resumo_i04`, `resumo_i05`, `resumo_i06`
-e `resumo_i10` em `data/processed/sige.sqlite` por padrão. Colunas de IDs de
+`atualizar_resumos_sqlite(...)` calcula os sete indicadores implementados e
+grava/substitui as tabelas `resumo_i01`, `resumo_i02`, `resumo_i03`,
+`resumo_i04`, `resumo_i05`, `resumo_i06` e `resumo_i10` em `data/processed/sige.sqlite` por padrão. Colunas de IDs de
 origem são armazenadas como JSON em texto.
 
-I07, I08 e I09 não fazem parte desta implementação.
+I07, I08 e I09 não fazem parte desta implementação. I11 também não está
+implementado neste projeto.
