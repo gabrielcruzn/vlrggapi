@@ -90,7 +90,9 @@ def _new_row(values=None, org="NRG", player="brawk", org_class="st-pl-country"):
     """Build a <tr> whose <td> order matches NEW_DATA_COLS (player first)."""
     values = values if values is not None else NEW_ROW_VALUES
     tds = [
-        f'<td class="mod-player"><a><div class="text-of">{player}</div>'
+        f'<td class="mod-player"><a href="/player/42222/brawk">'
+        f'<i class="flag mod-br"></i>'
+        f'<div class="text-of">{player}</div>'
         f'<div class="{org_class}">{org}</div></a></td>'
     ]
     for col in NEW_DATA_COLS:
@@ -218,8 +220,10 @@ def test_parse_stats_row_legacy_positional_fallback():
     row = HTMLParser(STATS_HTML).css_first("tbody tr")
 
     assert _parse_stats_row(row) == {
+        "player_id": "",
         "player": "TenZ Prime",
         "org": "Team Liquid",
+        "country": "",
         "agents": ["jett", "omen"],
         "rounds_played": "442",
         "rating": "1.36",
@@ -249,6 +253,8 @@ def test_parse_stats_row_new_markup_header_keyed():
     assert parsed["rating"] == "1.37"
     assert parsed["average_combat_score"] == "247"
     assert parsed["org"] == "NRG"
+    assert parsed["player_id"] == "42222"
+    assert parsed["country"] == "br"
     # clutch_attempts must come from the ``cl`` key, not a positional index.
     assert parsed["clutch_attempts"] == "7/35"
     # the inserted ``maps`` column must NOT leak into rounds_played.
@@ -307,6 +313,20 @@ def test_org_selector_missing_defaults_na():
     )
     row = HTMLParser(html).css_first("tbody tr")
     assert _parse_stats_row(row)["org"] == "N/A"
+
+
+def test_player_id_and_country_come_from_the_player_cell():
+    html = (
+        '<table><tbody><tr><td class="mod-player">'
+        '<a href="/player/1234/nami"><i class="flag mod-fr"></i>'
+        '<div class="text-of">Nami</div></a></td></tr></tbody></table>'
+    )
+    row = HTMLParser(html).css_first("tbody tr")
+
+    parsed = _parse_stats_row(row)
+
+    assert parsed["player_id"] == "1234"
+    assert parsed["country"] == "fr"
 
 
 # ---------------------------------------------------------------------------
@@ -377,7 +397,7 @@ async def test_vlr_stats_new_markup_end_to_end(monkeypatch):
     assert seg[0]["clutch_attempts"] == "7/35"
     # output key set is unchanged from upstream's contract
     assert set(seg[0].keys()) == {
-        "player", "org", "agents", "rounds_played", "rating",
+        "player_id", "player", "org", "country", "agents", "rounds_played", "rating",
         "average_combat_score", "kill_deaths", "kill_assists_survived_traded",
         "average_damage_per_round", "kills_per_round", "assists_per_round",
         "first_kills_per_round", "first_deaths_per_round", "headshot_percentage",

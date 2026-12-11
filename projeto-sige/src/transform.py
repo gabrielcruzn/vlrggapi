@@ -8,11 +8,27 @@ from datetime import date, datetime
 from pathlib import Path
 
 import pandas as pd
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, inspect
 from sqlalchemy.engine import URL
 
 CAMINHO_BANCO_PADRAO = (
     Path(__file__).resolve().parents[1] / "data" / "processed" / "sige.sqlite"
+)
+
+TABELA_JOGADORES = "jogadores"
+COLUNAS_JOGADOR = (
+    "id_jogador",
+    "alias",
+    "nome_real",
+    "pais",
+    "funcao",
+    "capitao",
+    "comissao",
+    "url",
+    "avatar",
+    "team_id",
+    "team_name",
+    "atualizado_em",
 )
 
 COLUNAS_SCRIM = (
@@ -30,6 +46,30 @@ COLUNAS_ROUNDS_LADO = ("rounds_ataque_nosso", "rounds_defesa_nosso", "rounds_ata
 TODOS_OS_MAPAS = "Todos os mapas"
 LADO_ATAQUE = "Ataque"
 LADO_DEFESA = "Defesa"
+
+# VLR.GG's team-page roster often reports coaches and managers with
+# ``is_staff=False``. The role text is the reliable signal, so both are checked.
+TERMOS_COMISSAO = (
+    "coach",
+    "manager",
+    "analyst",
+    "analista",
+    "treinador",
+    "gerente",
+    "performance",
+    "staff",
+)
+
+
+def funcao_indica_comissao(membro: dict) -> bool:
+    """Diz se um integrante do elenco é comissão técnica, não jogador."""
+    if membro.get("is_staff"):
+        return True
+    funcao = str(membro.get("role") or "").strip().casefold()
+    if not funcao:
+        return False
+    return any(termo in funcao for termo in TERMOS_COMISSAO)
+
 
 
 def _validar_colunas(
@@ -697,3 +737,105 @@ def atualizar_resumos_sqlite(
     finally:
         engine.dispose()
     return resumos
+
+
+def preparar_jogadores(
+    elenco: object,
+    team_id: str,
+    team_name: str,
+    atualizado_em: str | datetime | None = None,
+) -> pd.DataFrame:
+    """Normaliza o elenco recebido da API para a tabela local de jogadores."""
+    if not isinstance(elenco, list):
+        raise ValueError("O perfil da equipe não contém uma lista de elenco válida.")
+    momento = (
+        datetime.now().astimezone().replace(microsecond=0).isoformat()
+        if atualizado_em is None
+        else pd.Timestamp(atualizado_em).isoformat()
+    )
+    linhas = []
+    vistos: set[str] = set()
+    for membro in elenco:
+        if not isinstance(membro, dict):
+            raise ValueError("O perfil da equipe contém um integrante inválido.")
+        id_jogador = str(membro.get("id") or "").strip()
+        if not id_jogador.isdigit() or id_jogador in vistos:
+            continue
+        vistos.add(id_jogador)
+        linhas.append(
+            {
+                "id_jogador": id_jogador,
+                "alias": str(membro.get("alias") or "").strip(),
+                "nome_real": str(membro.get("real_name") or "").strip(),
+                "pais": str(membro.get("country") or "").strip(),
+                "funcao": str(membro.get("role") or "").strip(),
+                "capitao": bool(membro.get("is_captain")),
+                "comissao": funcao_indica_comissao(membro),
+                "url": str(membro.get("url") or "").strip(),
+                "avatar": str(membro.get("avatar") or "").strip(),
+                "team_id": str(team_id),
+                "team_name": str(team_name).strip(),
+                "atualizado_em": momento,
+            }
+        )
+    return pd.DataFrame(linhas, columns=COLUNAS_JOGADOR)
+
+
+def persistir_jogadores(
+    elenco: object,
+    team_id: str,
+    team_name: str,
+    caminho_banco: str | Path = CAMINHO_BANCO_PADRAO,
+    atualizado_em: str | datetime | None = None,
+) -> pd.DataFrame:
+    """Grava o elenco no SQLite sem apagar jogadores de outras equipes."""
+    novos = preparar_jogadores(elenco, team_id, team_name, atualizado_em)
+    caminho = Path(caminho_banco)
+    caminho.parent.mkdir(parents=True, exist_ok=True)
+    engine = create_engine(URL.create("sqlite", database=str(caminho)))
+    try:
+        with engine.begin() as conexao:
+            if inspect(conexao).has_table(TABELA_JOGADORES):
+                existentes = pd.read_sql_query(
+                    f'SELECT * FROM "{TABELA_JOGADORES}"', conexao
+                ).reindex(columns=COLUNAS_JOGADOR)
+            else:
+                existentes = pd.DataFrame(columns=COLUNAS_JOGADOR)
+            combinados = pd.concat([existentes, novos], ignore_index=True)
+            combinados = combinados.drop_duplicates(
+                subset=["id_jogador"], keep="last"
+            )
+            combinados.to_sql(
+                TABELA_JOGADORES,
+                con=conexao,
+                if_exists="replace",
+                index=False,
+            )
+    finally:
+        engine.dispose()
+    return combinados.reset_index(drop=True)
+
+
+def carregar_jogadores(
+    team_id: str | None = None,
+    caminho_banco: str | Path = CAMINHO_BANCO_PADRAO,
+) -> pd.DataFrame:
+    """Lê os jogadores persistidos, opcionalmente filtrando por equipe."""
+    caminho = Path(caminho_banco)
+    if not caminho.is_file():
+        return pd.DataFrame(columns=COLUNAS_JOGADOR)
+    engine = create_engine(URL.create("sqlite", database=str(caminho)))
+    try:
+        with engine.connect() as conexao:
+            if not inspect(conexao).has_table(TABELA_JOGADORES):
+                return pd.DataFrame(columns=COLUNAS_JOGADOR)
+            jogadores = pd.read_sql_query(
+                f'SELECT * FROM "{TABELA_JOGADORES}"', conexao
+            )
+    finally:
+        engine.dispose()
+    if team_id is not None:
+        jogadores = jogadores.loc[
+            jogadores["team_id"].astype(str) == str(team_id)
+        ]
+    return jogadores.reindex(columns=COLUNAS_JOGADOR).reset_index(drop=True)

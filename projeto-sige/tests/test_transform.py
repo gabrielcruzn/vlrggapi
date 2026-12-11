@@ -3,6 +3,7 @@ import sqlite3
 import pandas as pd
 import pytest
 from src.transform import (
+    COLUNAS_JOGADOR,
     atualizar_resumos_sqlite,
     calcular_i01_aproveitamento_por_mapa,
     calcular_i02_saldo_medio_rounds,
@@ -11,7 +12,11 @@ from src.transform import (
     calcular_i05_sequencia_atual,
     calcular_i06_variacao_aproveitamento,
     calcular_i10_cobertura_treino,
+    carregar_jogadores,
+    funcao_indica_comissao,
     obter_origens,
+    persistir_jogadores,
+    preparar_jogadores,
     preparar_scrims,
 )
 
@@ -380,3 +385,111 @@ def test_periodo_vazio_e_persistencia_dos_resumos(tmp_path):
         "resumo_i10",
     }.issubset(tabelas)
     assert ids == "[]"
+
+
+def test_preparar_jogadores_normaliza_elenco_e_ignora_sem_id():
+    tabela = preparar_jogadores(
+        [
+            {
+                "id": "9",
+                "alias": "TenZ",
+                "real_name": "Tyson Ngo",
+                "country": "ca",
+                "role": "Player",
+                "is_captain": True,
+                "is_staff": False,
+                "url": "https://www.vlr.gg/player/9/tenz",
+                "avatar": "https://owcdn.net/img/tenz.png",
+            },
+            {"id": "", "alias": "Sem ID"},
+            {"id": "9", "alias": "Duplicado"},
+        ],
+        team_id="2",
+        team_name="Sentinels",
+        atualizado_em="2026-12-10T10:00:00-03:00",
+    )
+
+    assert list(tabela.columns) == list(COLUNAS_JOGADOR)
+    assert tabela["id_jogador"].tolist() == ["9"]
+    linha = tabela.iloc[0]
+    assert linha["alias"] == "TenZ"
+    assert linha["team_id"] == "2"
+    assert bool(linha["capitao"]) is True
+    assert bool(linha["comissao"]) is False
+    assert linha["atualizado_em"] == "2026-12-10T10:00:00-03:00"
+
+
+def test_preparar_jogadores_rejeita_elenco_invalido():
+    with pytest.raises(ValueError, match="lista de elenco"):
+        preparar_jogadores(None, "1", "Equipe")
+    with pytest.raises(ValueError, match="integrante inválido"):
+        preparar_jogadores([None], "1", "Equipe")
+
+
+def test_funcao_indica_comissao_usa_cargo_quando_is_staff_falha():
+    assert funcao_indica_comissao({"role": "head coach", "is_staff": False}) is True
+    assert funcao_indica_comissao({"role": "manager", "is_staff": False}) is True
+    assert funcao_indica_comissao({"role": "Inactive", "is_staff": False}) is False
+    assert funcao_indica_comissao({"role": "", "is_staff": False}) is False
+
+
+def test_preparar_jogadores_marca_comissao_pela_funcao():
+    tabela = preparar_jogadores(
+        [
+            {"id": "1", "alias": "Coach", "role": "assistant coach", "is_staff": False},
+            {"id": "2", "alias": "Jogador", "role": "", "is_staff": False},
+        ],
+        team_id="2",
+        team_name="Equipe",
+        atualizado_em="2026-12-10T10:00:00-03:00",
+    )
+
+    comissao = dict(zip(tabela["alias"], tabela["comissao"]))
+    assert bool(comissao["Coach"]) is True
+    assert bool(comissao["Jogador"]) is False
+
+
+def test_persistir_e_carregar_jogadores_preserva_outras_equipes(tmp_path):
+    banco = tmp_path / "sige.sqlite"
+    persistir_jogadores(
+        [{"id": "9", "alias": "TenZ"}],
+        "1",
+        "Sentinels",
+        banco,
+        atualizado_em="2026-12-10T10:00:00",
+    )
+    persistir_jogadores(
+        [{"id": "2", "alias": "Aspas"}],
+        "2",
+        "LOUD",
+        banco,
+        atualizado_em="2026-12-10T10:00:00",
+    )
+
+    todos = carregar_jogadores(caminho_banco=banco)
+    assert todos["id_jogador"].tolist() == ["9", "2"]
+    assert carregar_jogadores(team_id="2", caminho_banco=banco)["alias"].tolist() == [
+        "Aspas"
+    ]
+
+    # Reencontrar o mesmo jogador em outra equipe atualiza a linha, sem duplicar.
+    persistir_jogadores(
+        [{"id": "9", "alias": "TenZ"}],
+        "3",
+        "NRG",
+        banco,
+        atualizado_em="2026-12-11T10:00:00",
+    )
+    todos = carregar_jogadores(caminho_banco=banco)
+    assert len(todos) == 2
+    assert carregar_jogadores(team_id="3", caminho_banco=banco)["alias"].tolist() == [
+        "TenZ"
+    ]
+    assert carregar_jogadores(team_id="1", caminho_banco=banco).empty
+
+
+def test_carregar_jogadores_sem_banco_retorna_tabela_vazia(tmp_path):
+    tabela = carregar_jogadores(caminho_banco=tmp_path / "nao-existe.sqlite")
+
+    assert tabela.empty
+    assert list(tabela.columns) == list(COLUNAS_JOGADOR)

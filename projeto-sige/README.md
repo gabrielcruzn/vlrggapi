@@ -88,6 +88,52 @@ Na seção **Scrims**, use **Atualizar indicadores de scrims** após alterar os
 CSVs. O resumo é salvo em `data/processed/sige.sqlite`; o Compose monta a pasta
 `data` para manter os CSVs e o banco entre reinicializações.
 
+## Tela de jogadores
+
+O painel tem duas navegações no topo: **Equipes** e **Jogadores**. A navegação
+**Jogadores** é global e não exige selecionar uma equipe — útil para jogadores
+que estão sem time no momento.
+
+- **Top 10 global** — os dez maiores ratings do VLR.gg com pelo menos 200
+  rounds, com time (ou **Sem equipe**), país, agentes, rounds, rating, ACS e
+  K/D. Clique no nome do jogador na tabela para abrir a ficha.
+- **Buscar por nome** — consulta `/v2/search` e lista qualquer jogador do
+  VLR.gg, com ou sem equipe, incluindo quem está fora do Top 10. O nome também
+  é clicável.
+
+### Ficha do jogador
+
+Ao abrir um jogador, a lista é substituída pela ficha, com **← Voltar**
+retornando ao contexto anterior. A ficha mostra:
+
+- avatar, nome real, país, time atual com logo e “desde” (ou **Sem equipe**);
+- resumo calculado a partir das estatísticas por agente: premiações, rounds,
+  rating e ACS ponderados por rounds, K/D agregado e os agentes mais jogados;
+- **desempenho por mapa** calculado a partir das últimas partidas (amostra de
+  5, 10 ou 20): jogos, vitórias, aproveitamento, rating, ACS, K/D, KAST, ADR e
+  HS%, com destaque para o melhor e o pior mapa (usa ACS quando o VLR.gg não
+  publica o rating da partida);
+- estatísticas por agente (17 métricas) com retrato de cada agente;
+- times anteriores com logo e colocações em eventos com link;
+- histórico de partidas paginado e o resumo de vitórias/derrotas da página.
+
+O desempenho por mapa usa o apelido atual do jogador; partidas disputadas com
+outro apelido não entram na amostra. As redes sociais e notícias devolvidas pela
+API não são exibidas: hoje esses campos vêm genéricos ou vazios.
+
+Dentro de **Equipes**, a aba **Elenco** abre a mesma ficha pelo botão
+**Abrir ficha do jogador**. Na **Visão geral**, o seletor **Ver perfil
+detalhado** também leva direto à ficha escolhida.
+
+Ao carregar uma equipe, o elenco é salvo na tabela `jogadores` do
+`data/processed/sige.sqlite`. A tabela guarda uma linha por jogador (`id`,
+alias, nome real, país, função, capitão, comissão, URL, avatar, `team_id`,
+nome da equipe e `atualizado_em`) e é usada para listar jogadores já
+conhecidos quando a API não devolve o elenco. Reencontrar o mesmo jogador em
+outra equipe atualiza a linha, sem duplicar registros. Integrantes com cargo de
+comissão técnica (coach, manager, analista) são marcados como `comissao` mesmo
+quando a API devolve `is_staff` falso.
+
 ## Coletar dados
 
 Com a API em execução e o ambiente virtual do SIGE ativado, a coleta bruta

@@ -1,6 +1,6 @@
 requests
 pandas
 SQLAlchemy
-streamlit
+streamlit>=1.68
 pytest
 

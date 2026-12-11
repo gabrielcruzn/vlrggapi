@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from html import escape
 from pathlib import Path
@@ -13,11 +15,15 @@ from urllib.parse import urlparse
 import pandas as pd
 import requests
 import streamlit as st
+from sqlalchemy.exc import SQLAlchemyError
 
 from src.transform import (
     CAMINHO_BANCO_PADRAO,
     atualizar_resumos_sqlite,
+    carregar_jogadores,
+    funcao_indica_comissao,
     obter_origens,
+    persistir_jogadores,
 )
 
 API_BASE_URL = os.getenv("VLRGGAPI_BASE_URL", "http://127.0.0.1:3001").rstrip("/")
@@ -34,6 +40,8 @@ TABELAS_RESUMO = (
     "resumo_i06",
     "resumo_i10",
 )
+TOP_JOGADORES = 10
+ROUNDS_MINIMOS_TOP = 200
 
 
 def extrair_segmentos(resposta: object) -> list[dict]:
@@ -67,6 +75,21 @@ def extrair_equipes_busca(resposta: object) -> list[dict]:
     if any(not isinstance(equipe, dict) for equipe in equipes):
         raise ValueError("A API retornou um resultado de equipe inválido.")
     return [equipe for equipe in equipes if str(equipe.get("id", "")).isdigit()]
+
+
+def extrair_jogadores_busca(resposta: object) -> list[dict]:
+    """Valida e devolve os jogadores do resultado categorizado de /v2/search."""
+    if not isinstance(resposta, dict) or resposta.get("status") != "success":
+        raise ValueError("A API não retornou uma busca válida.")
+    dados = resposta.get("data")
+    segmentos = dados.get("segments") if isinstance(dados, dict) else None
+    resultados = segmentos.get("results") if isinstance(segmentos, dict) else None
+    jogadores = resultados.get("players") if isinstance(resultados, dict) else None
+    if not isinstance(jogadores, list):
+        raise ValueError("A busca da API não contém a lista de jogadores.")
+    if any(not isinstance(jogador, dict) for jogador in jogadores):
+        raise ValueError("A API retornou um resultado de jogador inválido.")
+    return [jogador for jogador in jogadores if str(jogador.get("id", "")).isdigit()]
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -174,17 +197,48 @@ def buscar_equipes(base_url: str, nome: str) -> list[dict]:
     return extrair_equipes_busca(conteudo)
 
 
+@st.cache_data(ttl=300, show_spinner=False)
+def buscar_jogadores(base_url: str, nome: str) -> list[dict]:
+    """Pesquisa jogadores pelo nome na rota de busca da vlrggapi."""
+    resposta = requests.get(
+        f"{base_url.rstrip('/')}/v2/search",
+        params={"q": nome.strip()},
+        timeout=TIMEOUT_SECONDS,
+    )
+    resposta.raise_for_status()
+    try:
+        conteudo = resposta.json()
+    except ValueError as erro:
+        raise ValueError("A API retornou conteúdo que não é JSON válido.") from erro
+    return extrair_jogadores_busca(conteudo)
+
+
 def formatar_data(valor: object) -> str:
     """Formata as datas ISO recebidas da API sem inventar valores ausentes."""
     if not valor:
         return "Data não disponível"
     texto = str(valor).strip()
-    for formato in ("%Y/%m/%d", "%Y-%m-%d"):
-        try:
-            return datetime.strptime(texto, formato).strftime("%d/%m/%Y")
-        except ValueError:
-            continue
+    # Player match history returns date and time concatenated ("2026/11/013:00 pm"),
+    # so the first ten characters still carry a valid date.
+    candidatos = [texto[:10], texto] if len(texto) > 10 else [texto]
+    for candidato in candidatos:
+        for formato in ("%Y/%m/%d", "%Y-%m-%d"):
+            try:
+                return datetime.strptime(candidato, formato).strftime("%d/%m/%Y")
+            except ValueError:
+                continue
     return texto
+
+
+def obter_hora_partida(partida: dict) -> str:
+    """Devolve o horário da partida, separando-o da data quando vierem juntos."""
+    hora = str(partida.get("time") or partida.get("eta") or "").strip()
+    if hora:
+        return hora
+    data = str(partida.get("date") or "").strip()
+    if len(data) > 10:
+        return data[10:].strip()
+    return ""
 
 
 def obter_nome_equipe(equipe: object) -> str:
@@ -219,6 +273,48 @@ def link_http_valido(valor: object) -> str | None:
     if urlparse(endereco).scheme not in {"http", "https"}:
         return None
     return endereco
+
+
+def _numero(valor: object) -> float | None:
+    """Converte métricas textuais da API (``"1.03"``, ``"74%"``) em número."""
+    if valor is None:
+        return None
+    texto = str(valor).strip().replace("%", "").replace(",", ".")
+    if not texto:
+        return None
+    try:
+        return float(texto)
+    except ValueError:
+        return None
+
+
+def bandeira_pais(codigo: object) -> str:
+    """Gera a bandeira (emoji) a partir do código ISO de duas letras."""
+    texto = str(codigo or "").strip().lower()
+    if len(texto) != 2 or not texto.isalpha() or texto == "un":
+        return ""
+    return "".join(chr(0x1F1E6 + ord(letra) - ord("a")) for letra in texto)
+
+
+def url_agente(agente: object) -> str | None:
+    """URL do retrato do agente no catálogo do VLR.gg."""
+    slug = str(agente or "").strip().lower()
+    if not slug:
+        return None
+    return f"https://www.vlr.gg/img/vlr/game/agents/{slug}.png"
+
+
+def jogador_clicado(clique: object, ids: object) -> str | None:
+    """Mapeia o clique de uma ButtonColumn para o ID do jogador daquela linha."""
+    if clique is None or not isinstance(ids, (list, tuple)):
+        return None
+    try:
+        linha = int(clique["row"])  # type: ignore[index]
+    except (KeyError, TypeError, ValueError):
+        return None
+    if 0 <= linha < len(ids):
+        return str(ids[linha])
+    return None
 
 
 def preparar_estatisticas_mapa(segmentos: list[dict]) -> pd.DataFrame:
@@ -272,6 +368,147 @@ def preparar_tabela_elenco(elenco: object) -> pd.DataFrame:
         ],
         columns=colunas,
     )
+
+
+COLUNAS_AGENTE_API = (
+    "agent",
+    "usage_count",
+    "usage_pct",
+    "rounds",
+    "rating",
+    "acs",
+    "kd",
+    "kast",
+    "adr",
+    "kpr",
+    "apr",
+    "fk_fd",
+    "kills",
+    "deaths",
+    "assists",
+    "fk",
+    "fd",
+)
+COLUNAS_AGENTE_TELA = {
+    "agent": "Agente",
+    "usage_count": "Uso",
+    "usage_pct": "Uso (%)",
+    "rounds": "Rounds",
+    "rating": "Rating",
+    "acs": "ACS",
+    "kd": "K/D",
+    "kast": "KAST",
+    "adr": "ADR",
+    "kpr": "KPR",
+    "apr": "APR",
+    "fk_fd": "FK/FD",
+    "kills": "Abates",
+    "deaths": "Mortes",
+    "assists": "Assistências",
+    "fk": "FK",
+    "fd": "FD",
+}
+
+
+def preparar_tabela_agentes(agentes: object) -> pd.DataFrame:
+    """Seleciona as métricas por agente retornadas no perfil do jogador."""
+    colunas = list(COLUNAS_AGENTE_TELA.values())
+    if not isinstance(agentes, list):
+        raise ValueError("O perfil do jogador não contém uma lista de agentes válida.")
+    if any(not isinstance(agente, dict) for agente in agentes):
+        raise ValueError("O perfil do jogador contém um agente inválido.")
+    if not agentes:
+        return pd.DataFrame(columns=colunas)
+    dados = pd.DataFrame(agentes)
+    faltantes = [coluna for coluna in COLUNAS_AGENTE_API if coluna not in dados.columns]
+    if faltantes:
+        raise ValueError(
+            "O perfil do jogador não retornou as métricas esperadas: "
+            + ", ".join(faltantes)
+        )
+    return dados.loc[:, list(COLUNAS_AGENTE_API)].rename(
+        columns=COLUNAS_AGENTE_TELA
+    )
+
+
+def preparar_tabela_times_anteriores(times: object) -> pd.DataFrame:
+    """Prepara os times anteriores do jogador para exibição."""
+    colunas = ["Logo", "Time", "Sigla", "Período"]
+    if not isinstance(times, list):
+        raise ValueError("O perfil do jogador não contém uma lista de times válida.")
+    if any(not isinstance(time, dict) for time in times):
+        raise ValueError("O perfil do jogador contém um time anterior inválido.")
+    return pd.DataFrame(
+        [
+            {
+                "Logo": link_http_valido(time.get("logo")) or "",
+                "Time": time.get("name") or "",
+                "Sigla": time.get("tag") or "",
+                "Período": time.get("dates") or "",
+            }
+            for time in times
+        ],
+        columns=colunas,
+    )
+
+
+def preparar_tabela_colocacoes(colocacoes: object) -> pd.DataFrame:
+    """Prepara as colocações em eventos do jogador para exibição."""
+    colunas = ["Evento", "Série", "Colocação", "Prêmio", "Time", "Data", "Link"]
+    if not isinstance(colocacoes, list):
+        raise ValueError(
+            "O perfil do jogador não contém uma lista de colocações válida."
+        )
+    if any(not isinstance(colocacao, dict) for colocacao in colocacoes):
+        raise ValueError("O perfil do jogador contém uma colocação inválida.")
+    return pd.DataFrame(
+        [
+            {
+                "Evento": colocacao.get("event") or "",
+                "Série": colocacao.get("series") or "",
+                "Colocação": colocacao.get("placement") or "",
+                "Prêmio": colocacao.get("prize") or "",
+                "Time": colocacao.get("team") or "",
+                "Data": colocacao.get("date") or "",
+                "Link": link_http_valido(colocacao.get("url")) or "",
+            }
+            for colocacao in colocacoes
+        ],
+        columns=colunas,
+    )
+
+
+def formatar_identidade_jogador(jogador: dict) -> str:
+    """Combina alias e nome real sem repetir o mesmo texto."""
+    alias = str(jogador.get("alias") or "Jogador sem nome").strip()
+    nome_real = str(jogador.get("real_name") or "").strip()
+    if not nome_real or nome_real.casefold() == alias.casefold():
+        identidade = alias
+    else:
+        identidade = f"{alias} · {nome_real}"
+    funcao = str(jogador.get("role") or "").strip().casefold()
+    if funcao in {"inactive", "inativo"}:
+        return f"{identidade} (inativo)"
+    return identidade
+
+
+def preparar_jogadores_elenco(elenco: object) -> list[dict]:
+    """Seleciona jogadores com ID válido, excluindo a comissão técnica."""
+    if not isinstance(elenco, list):
+        raise ValueError("O perfil da equipe não contém uma lista de elenco válida.")
+    jogadores: list[dict] = []
+    vistos: set[str] = set()
+    for membro in elenco:
+        if not isinstance(membro, dict):
+            raise ValueError("O perfil da equipe contém um integrante inválido.")
+        if funcao_indica_comissao(membro):
+            continue
+        id_jogador = str(membro.get("id") or "").strip()
+        if not id_jogador.isdigit() or id_jogador in vistos:
+            continue
+        vistos.add(id_jogador)
+        jogadores.append({**membro, "id": id_jogador})
+    return jogadores
 
 
 def extrair_ids_origem(valor: object) -> list[str]:
@@ -335,6 +572,56 @@ def _carregar_partidas(team_id: str, status: str, pagina: int) -> list[dict]:
             )
         )
     return partidas
+
+
+def _carregar_perfil_jogador(player_id: str) -> dict:
+    segmentos = requisitar_segmentos(
+        API_BASE_URL,
+        f"/v2/player/{player_id}",
+        (("timespan", "all"),),
+    )
+    if not segmentos:
+        raise ValueError("A API não encontrou dados para esse jogador.")
+    perfil = segmentos[0]
+    if not isinstance(perfil, dict):
+        raise ValueError("A API retornou um perfil de jogador inválido.")
+    return perfil
+
+
+def _carregar_partidas_jogador(player_id: str, pagina: int) -> list[dict]:
+    return requisitar_segmentos(
+        API_BASE_URL,
+        f"/v2/player/{player_id}/matches",
+        (("page", str(pagina)),),
+    )
+
+
+def _registrar_jogadores(equipe: dict, team_id: str) -> None:
+    """Salva o elenco no SQLite uma vez por versão da resposta da API."""
+    elenco = equipe.get("roster")
+    if not isinstance(elenco, list):
+        return
+    assinatura = json.dumps(elenco, sort_keys=True, ensure_ascii=False, default=str)
+    resumo = hashlib.sha256(assinatura.encode("utf-8")).hexdigest()
+    registro = st.session_state.get("jogadores-registrados")
+    if not isinstance(registro, dict):
+        registro = {}
+        st.session_state["jogadores-registrados"] = registro
+    if registro.get(team_id) == resumo:
+        return
+    try:
+        persistir_jogadores(elenco, team_id, obter_nome_equipe(equipe))
+    except (OSError, ValueError, SQLAlchemyError) as erro:
+        st.sidebar.warning(f"Não foi possível salvar o elenco no banco local: {erro}")
+        return
+    registro[team_id] = resumo
+
+
+def _abrir_jogador(player_id: str, team_id: str) -> None:
+    """Callback: leva o painel para a ficha do jogador a partir da visão geral."""
+    st.session_state["secao-equipe"] = "Elenco"
+    st.session_state["jogador-selecionado"] = str(player_id)
+    _abrir_ficha_jogador(player_id, "elenco", team_id)
 
 
 def _renderizar_mapas(team_id: str, partida: dict) -> None:
@@ -411,7 +698,7 @@ def _renderizar_partida(partida: dict, indice: int, team_id: str) -> None:
     evento = escape(str(partida.get("event") or "Campeonato não informado"))
     etapa = escape(str(partida.get("event_stage") or "").strip())
     data = formatar_data(partida.get("date"))
-    hora = str(partida.get("time") or partida.get("eta") or "")
+    hora = obter_hora_partida(partida)
     placar = str(partida.get("score") or "– : –")
     match_id = str(partida.get("match_id") or f"sem-id-{indice}")
 
@@ -675,6 +962,29 @@ def _renderizar_visao_geral(team_id: str, equipe: dict) -> None:
                 st.info("A API não retornou integrantes para esta equipe.")
             else:
                 st.dataframe(elenco, use_container_width=True, hide_index=True)
+                try:
+                    jogadores = preparar_jogadores_elenco(equipe.get("roster", []))
+                except ValueError as erro_jogadores:
+                    st.warning(str(erro_jogadores))
+                else:
+                    if jogadores:
+                        rotulos = {
+                            jogador["id"]: formatar_identidade_jogador(jogador)
+                            for jogador in jogadores
+                        }
+                        escolhido = st.selectbox(
+                            "Abrir perfil do jogador",
+                            options=list(rotulos),
+                            format_func=rotulos.get,
+                            key=f"jogador-visao-{team_id}",
+                        )
+                        st.button(
+                            "Ver perfil detalhado",
+                            key=f"abrir-perfil-{team_id}",
+                            on_click=_abrir_jogador,
+                            args=(escolhido, team_id),
+                            use_container_width=True,
+                        )
 
     with eventos_coluna:
         st.subheader("Resultados em eventos")
@@ -765,6 +1075,816 @@ def _registrar_scrim_no_csv(registro: dict) -> pd.DataFrame:
     return novo
 
 
+def calcular_resumo_jogador(perfil: dict) -> dict:
+    """Calcula métricas agregadas a partir das estatísticas por agente."""
+    agentes = perfil.get("agent_stats")
+    agentes = (
+        [agente for agente in agentes if isinstance(agente, dict)]
+        if isinstance(agentes, list)
+        else []
+    )
+
+    def ponderado(campo: str) -> float | None:
+        total = 0.0
+        peso = 0.0
+        for agente in agentes:
+            valor = _numero(agente.get(campo))
+            rounds = _numero(agente.get("rounds"))
+            if valor is None or rounds is None or rounds <= 0:
+                continue
+            total += valor * rounds
+            peso += rounds
+        return total / peso if peso else None
+
+    rounds = sum(_numero(agente.get("rounds")) or 0 for agente in agentes)
+    kills = sum(_numero(agente.get("kills")) or 0 for agente in agentes)
+    deaths = sum(_numero(agente.get("deaths")) or 0 for agente in agentes)
+    top = sorted(
+        agentes,
+        key=lambda agente: _numero(agente.get("usage_count")) or 0,
+        reverse=True,
+    )[:3]
+    return {
+        "rounds": int(rounds),
+        "rating": ponderado("rating"),
+        "acs": ponderado("acs"),
+        "kast": ponderado("kast"),
+        "adr": ponderado("adr"),
+        "kd": (kills / deaths) if deaths else None,
+        "top_agentes": [
+            {
+                "agente": str(agente.get("agent") or "").strip(),
+                "uso": int(_numero(agente.get("usage_count")) or 0),
+                "pct": str(agente.get("usage_pct") or "").strip(),
+            }
+            for agente in top
+            if str(agente.get("agent") or "").strip()
+        ],
+    }
+
+
+def preparar_desempenho_mapas(detalhes: object, apelido: object) -> pd.DataFrame:
+    """Agrega as estatísticas do jogador por mapa a partir de detalhes de partidas."""
+    colunas = [
+        "Mapa",
+        "Jogos",
+        "Vitórias",
+        "Derrotas",
+        "Aproveitamento (%)",
+        "Rating",
+        "ACS",
+        "K/D",
+        "KAST (%)",
+        "ADR",
+        "HS (%)",
+    ]
+    if not isinstance(detalhes, list):
+        raise ValueError("A API não retornou detalhes de partidas válidos.")
+    nome = str(apelido or "").strip().casefold()
+    if not nome:
+        return pd.DataFrame(columns=colunas)
+
+    acumulado: dict[str, dict] = {}
+    for detalhe in detalhes:
+        if not isinstance(detalhe, dict):
+            continue
+        mapas = detalhe.get("maps")
+        if not isinstance(mapas, list):
+            continue
+        for mapa in mapas:
+            if not isinstance(mapa, dict):
+                continue
+            nome_mapa = str(mapa.get("map_name") or "").strip()
+            jogadores = mapa.get("players")
+            if not nome_mapa or not isinstance(jogadores, dict):
+                continue
+            lado = None
+            entrada = None
+            for chave in ("team1", "team2"):
+                for jogador in jogadores.get(chave) or []:
+                    if not isinstance(jogador, dict):
+                        continue
+                    if str(jogador.get("name") or "").strip().casefold() == nome:
+                        lado, entrada = chave, jogador
+                        break
+                if entrada is not None:
+                    break
+            if entrada is None or lado is None:
+                continue
+            adversario = "team2" if lado == "team1" else "team1"
+            placar = mapa.get("score")
+            placar = placar if isinstance(placar, dict) else {}
+            nosso = _numero(placar.get(lado))
+            deles = _numero(placar.get(adversario))
+            venceu = nosso is not None and deles is not None and nosso > deles
+            registro = acumulado.setdefault(
+                nome_mapa,
+                {
+                    "Jogos": 0,
+                    "Vitórias": 0,
+                    "rating": [],
+                    "acs": [],
+                    "kills": 0.0,
+                    "deaths": 0.0,
+                    "kast": [],
+                    "adr": [],
+                    "hs": [],
+                },
+            )
+            registro["Jogos"] += 1
+            if venceu:
+                registro["Vitórias"] += 1
+            for campo, chave in (
+                ("rating", "rating"),
+                ("acs", "acs"),
+                ("kast", "kast"),
+                ("adr", "adr"),
+                ("hs", "hs_pct"),
+            ):
+                valor = _numero(entrada.get(chave))
+                if valor is not None:
+                    registro[campo].append(valor)
+            registro["kills"] += _numero(entrada.get("kills")) or 0
+            registro["deaths"] += _numero(entrada.get("deaths")) or 0
+
+    linhas: list[dict] = []
+    for mapa, dados in acumulado.items():
+        jogos = dados["Jogos"]
+        vitorias = dados["Vitórias"]
+
+        def media(valores: list[float]) -> float | None:
+            return sum(valores) / len(valores) if valores else None
+
+        linhas.append(
+            {
+                "Mapa": mapa,
+                "Jogos": jogos,
+                "Vitórias": vitorias,
+                "Derrotas": jogos - vitorias,
+                "Aproveitamento (%)": (vitorias / jogos * 100) if jogos else None,
+                "Rating": media(dados["rating"]),
+                "ACS": media(dados["acs"]),
+                "K/D": (dados["kills"] / dados["deaths"])
+                if dados["deaths"]
+                else None,
+                "KAST (%)": media(dados["kast"]),
+                "ADR": media(dados["adr"]),
+                "HS (%)": media(dados["hs"]),
+            }
+        )
+    tabela = pd.DataFrame(linhas, columns=colunas)
+    if not tabela.empty:
+        tabela = tabela.sort_values(
+            ["Jogos", "Rating"], ascending=[False, False]
+        ).reset_index(drop=True)
+    return tabela
+
+
+def destacar_mapas(
+    tabela: pd.DataFrame, minimo_jogos: int = 2
+) -> tuple[dict | None, dict | None, str]:
+    """Devolve melhor/pior mapa por rating (ou ACS quando o rating falta)."""
+    if tabela.empty:
+        return None, None, ""
+    amostra = tabela.loc[tabela["Jogos"] >= minimo_jogos]
+    if amostra.empty:
+        amostra = tabela
+    if "ACS" not in amostra.columns or amostra["Rating"].notna().sum() >= 2:
+        metrica = "Rating"
+    else:
+        metrica = "ACS"
+    amostra = amostra.dropna(subset=[metrica])
+    if len(amostra) < 2:
+        return None, None, ""
+    melhor = amostra.loc[amostra[metrica].idxmax()]
+    pior = amostra.loc[amostra[metrica].idxmin()]
+    return melhor.to_dict(), pior.to_dict(), metrica
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def carregar_detalhes_partidas(
+    base_url: str, player_id: str, limite: int
+) -> list[dict]:
+    """Busca detalhes das partidas recentes para analisar o desempenho por mapa."""
+    partidas = requisitar_segmentos(
+        base_url,
+        f"/v2/player/{player_id}/matches",
+        (("page", "1"),),
+    )
+    ids = [
+        str(partida.get("match_id") or "").strip()
+        for partida in partidas
+        if str(partida.get("match_id") or "").strip().isdigit()
+    ][: max(1, int(limite))]
+    if not ids:
+        return []
+
+    def buscar(match_id: str) -> list[dict]:
+        try:
+            return requisitar_segmentos(
+                base_url,
+                f"/v2/match/{match_id}/details",
+                (("include", "maps,teams"),),
+            )
+        except (requests.RequestException, ValueError):
+            return []
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        resultados = list(executor.map(buscar, ids))
+    return [registros[0] for registros in resultados if registros]
+
+
+def _abrir_ficha_jogador(player_id: str, origem: str, team_id: str = "") -> None:
+    st.session_state["ficha-jogador-id"] = str(player_id)
+    st.session_state["ficha-jogador-origem"] = origem
+    st.session_state["ficha-jogador-time"] = str(team_id or "")
+
+
+def _fechar_ficha_jogador() -> None:
+    st.session_state.pop("ficha-jogador-id", None)
+    st.session_state.pop("ficha-jogador-origem", None)
+    st.session_state.pop("ficha-jogador-time", None)
+
+
+def _clique_jogador_tabela(
+    origem: str,
+    chave_clique: str,
+    chave_ids: str,
+) -> None:
+    """Callback da ButtonColumn: abre a ficha do jogador da linha clicada."""
+    player_id = jogador_clicado(
+        st.session_state.get(chave_clique),
+        st.session_state.get(chave_ids),
+    )
+    if player_id and player_id.isdigit():
+        _abrir_ficha_jogador(player_id, origem)
+
+
+def _clique_top_jogador() -> None:
+    _clique_jogador_tabela(
+        "global-top", "top-jogador-clique", "top-jogador-ids"
+    )
+
+
+def _clique_busca_jogador() -> None:
+    _clique_jogador_tabela(
+        "global-busca", "busca-jogador-clique", "busca-jogador-ids"
+    )
+
+
+def _trocar_modo_navegacao() -> None:
+    """Ao alternar entre Equipes e Jogadores, encerra a ficha aberta."""
+    _fechar_ficha_jogador()
+
+
+def _renderizar_ficha_jogador(player_id: str, origem: str) -> None:
+    """Tela dedicada com as informações completas do jogador."""
+    player_id = str(player_id).strip()
+    topo = st.columns([8, 2])
+    topo[0].subheader("Informações do jogador")
+    topo[1].button(
+        "← Voltar",
+        key=f"voltar-ficha-{origem}",
+        on_click=_fechar_ficha_jogador,
+        use_container_width=True,
+    )
+    try:
+        perfil = _carregar_perfil_jogador(player_id)
+    except (requests.RequestException, ValueError) as erro:
+        st.error(f"Não foi possível carregar o perfil do jogador: {erro}")
+        return
+
+    cabecalho, identidade = st.columns([1, 8])
+    avatar = link_http_valido(perfil.get("avatar"))
+    if avatar:
+        cabecalho.image(avatar, width=96)
+    else:
+        cabecalho.markdown("## 👤")
+
+    nome = str(perfil.get("name") or "Jogador").strip()
+    real = str(perfil.get("real_name") or "").strip()
+    pais_codigo = str(perfil.get("country") or "").strip().lower()
+    bandeira = bandeira_pais(pais_codigo)
+    if pais_codigo and pais_codigo != "un":
+        pais = f"{bandeira} {pais_codigo.upper()}".strip()
+    else:
+        pais = ""
+    identidade.subheader(nome)
+    identidade.caption(" · ".join(valor for valor in (real, pais) if valor))
+
+    atual = perfil.get("current_team")
+    atual = atual if isinstance(atual, dict) else {}
+    if atual.get("name"):
+        coluna_logo, coluna_time = st.columns([1, 11])
+        logo = link_http_valido(atual.get("logo"))
+        if logo:
+            coluna_logo.image(logo, width=36)
+        desde = str(atual.get("joined") or "").strip()
+        coluna_time.markdown(
+            f"**Time atual:** {escape(str(atual['name']))}"
+            + (f" · {escape(desde)}" if desde else "")
+        )
+    else:
+        st.caption("Sem equipe no momento.")
+
+    url_perfil = link_http_valido(perfil.get("url"))
+    if url_perfil is None and player_id.isdigit():
+        url_perfil = f"https://www.vlr.gg/player/{player_id}"
+    if url_perfil:
+        st.link_button("Abrir perfil no VLR.gg", url_perfil)
+
+    resumo = calcular_resumo_jogador(perfil)
+    metricas = st.columns(5)
+    metricas[0].metric("Premiações", str(perfil.get("total_winnings") or "—"))
+    metricas[1].metric(
+        "Rounds", f"{resumo['rounds']:,}".replace(",", ".") if resumo["rounds"] else "—"
+    )
+    metricas[2].metric(
+        "Rating",
+        f"{resumo['rating']:.2f}" if resumo["rating"] is not None else "—",
+    )
+    metricas[3].metric(
+        "ACS", f"{resumo['acs']:.1f}" if resumo["acs"] is not None else "—"
+    )
+    metricas[4].metric(
+        "K/D", f"{resumo['kd']:.2f}" if resumo["kd"] is not None else "—"
+    )
+
+    if resumo["top_agentes"]:
+        st.markdown("**Agentes mais jogados**")
+        colunas = st.columns(len(resumo["top_agentes"]))
+        for coluna, agente in zip(colunas, resumo["top_agentes"]):
+            foto = url_agente(agente["agente"])
+            if foto:
+                coluna.image(foto, width=48)
+            coluna.markdown(f"**{agente['agente'].title()}**")
+            coluna.caption(f"{agente['uso']} usos · {agente['pct'] or '—'}")
+
+    st.subheader("Desempenho por mapa")
+    st.caption(
+        "Calculado a partir das partidas mais recentes do jogador "
+        "(usa o apelido atual)."
+    )
+    amostra = st.selectbox(
+        "Partidas analisadas",
+        options=[5, 10, 20],
+        index=0,
+        key=f"amostra-mapas-{player_id}",
+    )
+    try:
+        with st.spinner("Analisando os mapas..."):
+            detalhes = carregar_detalhes_partidas(
+                API_BASE_URL, player_id, int(amostra)
+            )
+            tabela_mapas = preparar_desempenho_mapas(detalhes, nome)
+    except (requests.RequestException, ValueError) as erro:
+        st.error(f"Não foi possível analisar os mapas: {erro}")
+        tabela_mapas = pd.DataFrame()
+    else:
+        if detalhes and len(detalhes) < int(amostra):
+            st.caption(
+                f"Amostra parcial: {len(detalhes)} de {int(amostra)} "
+                "partidas analisadas."
+            )
+    if tabela_mapas.empty:
+        st.info("Não foi possível identificar o jogador nas partidas recentes.")
+    else:
+        st.caption(
+            "Destaques por rating (ou ACS quando o rating não está disponível)."
+        )
+        melhor, pior, metrica = destacar_mapas(tabela_mapas)
+        destaques = st.columns(2)
+        if melhor is not None:
+            detalhe = (
+                f"Rating {melhor['Rating']:.2f}"
+                if metrica == "Rating"
+                else f"ACS {melhor['ACS']:.1f}"
+            )
+            destaques[0].metric(
+                "Melhor mapa",
+                str(melhor["Mapa"]),
+                f"{detalhe} · {int(melhor['Jogos'])} jogo(s)",
+            )
+        if pior is not None:
+            detalhe = (
+                f"Rating {pior['Rating']:.2f}"
+                if metrica == "Rating"
+                else f"ACS {pior['ACS']:.1f}"
+            )
+            destaques[1].metric(
+                "Pior mapa",
+                str(pior["Mapa"]),
+                f"{detalhe} · {int(pior['Jogos'])} jogo(s)",
+            )
+        if melhor is None:
+            st.caption(
+                "Amostra insuficiente para destacar melhor e pior mapa."
+            )
+        st.dataframe(
+            tabela_mapas,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "Jogos": st.column_config.NumberColumn(format="%d"),
+                "Vitórias": st.column_config.NumberColumn(format="%d"),
+                "Derrotas": st.column_config.NumberColumn(format="%d"),
+                "Aproveitamento (%)": st.column_config.NumberColumn(format="%.0f%%"),
+                "Rating": st.column_config.NumberColumn(format="%.2f"),
+                "ACS": st.column_config.NumberColumn(format="%.1f"),
+                "K/D": st.column_config.NumberColumn(format="%.2f"),
+                "KAST (%)": st.column_config.NumberColumn(format="%.0f%%"),
+                "ADR": st.column_config.NumberColumn(format="%.1f"),
+                "HS (%)": st.column_config.NumberColumn(format="%.0f%%"),
+            },
+        )
+
+    agentes = perfil.get("agent_stats")
+    agentes = agentes if isinstance(agentes, list) else []
+    st.subheader("Estatísticas por agente")
+    try:
+        tabela_agentes = preparar_tabela_agentes(agentes)
+    except ValueError as erro:
+        st.error(str(erro))
+    else:
+        if tabela_agentes.empty:
+            st.info("O perfil não retornou estatísticas por agente.")
+        else:
+            tabela_agentes["Agente"] = (
+                tabela_agentes["Agente"].astype(str).str.title()
+            )
+            tabela_agentes.insert(
+                0, "Foto", tabela_agentes["Agente"].map(url_agente)
+            )
+            st.dataframe(
+                tabela_agentes,
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "Foto": st.column_config.ImageColumn("Foto", width="small"),
+                },
+            )
+
+    coluna_times, coluna_eventos = st.columns(2)
+    with coluna_times:
+        st.subheader("Times anteriores")
+        try:
+            tabela_times = preparar_tabela_times_anteriores(
+                perfil.get("past_teams") or []
+            )
+        except ValueError as erro:
+            st.error(str(erro))
+        else:
+            if tabela_times.empty:
+                st.info("O perfil não retornou times anteriores.")
+            else:
+                st.dataframe(
+                    tabela_times,
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "Logo": st.column_config.ImageColumn("Logo", width="small"),
+                    },
+                )
+
+    with coluna_eventos:
+        st.subheader("Colocações em eventos")
+        try:
+            tabela_colocacoes = preparar_tabela_colocacoes(
+                perfil.get("event_placements") or []
+            )
+        except ValueError as erro:
+            st.error(str(erro))
+        else:
+            if tabela_colocacoes.empty:
+                st.info("O perfil não retornou colocações em eventos.")
+            else:
+                st.dataframe(
+                    tabela_colocacoes,
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "Link": st.column_config.LinkColumn(
+                            "Evento", display_text="Abrir"
+                        ),
+                    },
+                )
+
+    st.subheader("Histórico de partidas")
+    pagina = st.number_input(
+        "Página do histórico",
+        min_value=1,
+        max_value=100,
+        value=1,
+        step=1,
+        key=f"pagina-jogador-{player_id}",
+    )
+    try:
+        partidas = _carregar_partidas_jogador(player_id, int(pagina))
+    except (requests.RequestException, ValueError) as erro:
+        st.error(f"Não foi possível carregar as partidas do jogador: {erro}")
+        return
+    if not partidas:
+        st.info("Nenhuma partida encontrada para essa página.")
+        return
+    vitorias = sum(
+        1 for partida in partidas if str(partida.get("result") or "").lower() == "win"
+    )
+    derrotas = sum(
+        1
+        for partida in partidas
+        if str(partida.get("result") or "").lower() == "loss"
+    )
+    st.caption(
+        f"{vitorias} vitória(s) e {derrotas} derrota(s) nesta página."
+    )
+    for indice, partida in enumerate(partidas):
+        _renderizar_partida(partida, indice, team_id="")
+
+
+
+def _abrir_jogador_elenco(team_id: str) -> None:
+    """Callback: abre a ficha do jogador selecionado no elenco da equipe."""
+    escolhido = st.session_state.get("jogador-selecionado")
+    if escolhido is None:
+        return
+    _abrir_ficha_jogador(str(escolhido), "elenco", team_id)
+
+
+def _renderizar_jogadores(team_id: str, equipe: dict) -> None:
+    if st.session_state.get("ficha-jogador-origem") == "elenco":
+        if (
+            st.session_state.get("ficha-jogador-time") == str(team_id)
+            and st.session_state.get("ficha-jogador-id")
+        ):
+            _renderizar_ficha_jogador(
+                str(st.session_state["ficha-jogador-id"]), "elenco"
+            )
+            return
+        _fechar_ficha_jogador()
+
+    st.header("Elenco")
+    try:
+        elenco = preparar_jogadores_elenco(equipe.get("roster", []))
+    except ValueError as erro:
+        st.error(str(erro))
+        return
+
+    opcoes = {
+        jogador["id"]: formatar_identidade_jogador(jogador) for jogador in elenco
+    }
+    try:
+        salvos = carregar_jogadores(team_id=team_id)
+    except (OSError, SQLAlchemyError) as erro:
+        st.warning(f"Não foi possível ler os jogadores salvos: {erro}")
+    else:
+        if not salvos.empty:
+            salvos = salvos.loc[~salvos["comissao"].astype(bool)]
+        if not salvos.empty:
+            st.caption(
+                f"{len(salvos)} jogador(es) salvo(s) no banco local para esta equipe."
+            )
+            for linha in salvos.itertuples(index=False):
+                opcoes.setdefault(
+                    str(linha.id_jogador),
+                    formatar_identidade_jogador(
+                        {"alias": linha.alias, "real_name": linha.nome_real}
+                    ),
+                )
+
+    if not opcoes:
+        st.info("A API não retornou jogadores com identificador para esta equipe.")
+        return
+
+    selecionado = st.session_state.get("jogador-selecionado")
+    if selecionado is not None and str(selecionado) not in opcoes:
+        st.session_state.pop("jogador-selecionado", None)
+    st.selectbox(
+        "Jogador",
+        options=list(opcoes),
+        format_func=opcoes.get,
+        key="jogador-selecionado",
+    )
+    st.button(
+        "Abrir ficha do jogador",
+        key=f"abrir-ficha-{team_id}",
+        on_click=_abrir_jogador_elenco,
+        args=(team_id,),
+        use_container_width=True,
+    )
+
+
+COLUNAS_TOP_JOGADOR = {
+    "player": "Jogador",
+    "org": "Time",
+    "country": "País",
+    "agents": "Agentes",
+    "rounds_played": "Rounds",
+    "rating": "Rating",
+    "average_combat_score": "ACS",
+    "kill_deaths": "K/D",
+}
+CAMPOS_TOP_JOGADOR = tuple(COLUNAS_TOP_JOGADOR)
+
+
+def preparar_tabela_top_jogadores(segmentos: object) -> pd.DataFrame:
+    """Prepara os dez primeiros jogadores do ranking global do VLR.gg."""
+    colunas = ["player_id", "Posição", *COLUNAS_TOP_JOGADOR.values()]
+    if not isinstance(segmentos, list):
+        raise ValueError("A API não retornou uma lista de jogadores válida.")
+    if any(not isinstance(jogador, dict) for jogador in segmentos):
+        raise ValueError("A API retornou um jogador inválido.")
+    linhas: list[dict] = []
+    for posicao, jogador in enumerate(segmentos[:TOP_JOGADORES], start=1):
+        faltantes = [campo for campo in CAMPOS_TOP_JOGADOR if campo not in jogador]
+        if faltantes:
+            raise ValueError(
+                "A API não retornou os campos esperados do jogador: "
+                + ", ".join(faltantes)
+            )
+        time = str(jogador.get("org") or "").strip()
+        agentes = jogador.get("agents")
+        agentes = agentes if isinstance(agentes, list) else []
+        pais = str(jogador.get("country") or "").strip().lower()
+        linhas.append(
+            {
+                "player_id": str(jogador.get("player_id") or "").strip(),
+                "Posição": posicao,
+                "Jogador": str(jogador.get("player") or "Jogador").strip(),
+                "Time": "Sem equipe" if not time or time.upper() == "N/A" else time,
+                "País": "—" if not pais or pais == "un" else pais.upper(),
+                "Agentes": ", ".join(str(agente) for agente in agentes),
+                "Rounds": pd.to_numeric(jogador.get("rounds_played"), errors="coerce"),
+                "Rating": pd.to_numeric(jogador.get("rating"), errors="coerce"),
+                "ACS": pd.to_numeric(
+                    jogador.get("average_combat_score"), errors="coerce"
+                ),
+                "K/D": pd.to_numeric(jogador.get("kill_deaths"), errors="coerce"),
+            }
+        )
+    return pd.DataFrame(linhas, columns=colunas)
+
+
+def preparar_tabela_busca_jogadores(jogadores: object) -> pd.DataFrame:
+    """Prepara os resultados de /v2/search para a lista de jogadores."""
+    colunas = ["player_id", "Foto", "Jogador", "Detalhe"]
+    if not isinstance(jogadores, list):
+        raise ValueError("A API não retornou uma lista de jogadores válida.")
+    if any(not isinstance(jogador, dict) for jogador in jogadores):
+        raise ValueError("A API retornou um resultado de jogador inválido.")
+    linhas: list[dict] = []
+    for jogador in jogadores:
+        id_jogador = str(jogador.get("id") or "").strip()
+        if not id_jogador.isdigit():
+            continue
+        foto = str(jogador.get("img") or "").strip()
+        if foto.startswith("//"):
+            foto = f"https:{foto}"
+        linhas.append(
+            {
+                "player_id": id_jogador,
+                "Foto": link_http_valido(foto) or "",
+                "Jogador": str(jogador.get("name") or "Jogador").strip(),
+                "Detalhe": str(jogador.get("description") or "—").strip() or "—",
+            }
+        )
+    return pd.DataFrame(linhas, columns=colunas)
+
+
+def _carregar_top_jogadores() -> list[dict]:
+    return requisitar_segmentos(
+        API_BASE_URL,
+        "/v2/stats",
+        (
+            ("region", "all"),
+            ("timespan", "all"),
+            ("min_rounds", str(ROUNDS_MINIMOS_TOP)),
+            ("min_rating", "0"),
+        ),
+    )
+
+
+def _renderizar_top_jogadores() -> None:
+    st.subheader("Top 10 global")
+    st.caption(
+        f"Os {TOP_JOGADORES} maiores ratings do VLR.gg no histórico, "
+        f"com pelo menos {ROUNDS_MINIMOS_TOP} rounds. "
+        "Jogadores sem equipe aparecem como “Sem equipe”."
+    )
+    try:
+        with st.spinner("Carregando o Top 10..."):
+            tabela = preparar_tabela_top_jogadores(_carregar_top_jogadores())
+    except (requests.RequestException, ValueError) as erro:
+        st.error(f"Não foi possível carregar o Top 10: {erro}")
+        return
+    if tabela.empty:
+        st.info("A API não retornou jogadores para o Top 10.")
+        return
+
+    st.session_state["top-jogador-ids"] = [
+        str(player_id) for player_id in tabela["player_id"]
+    ]
+    st.dataframe(
+        tabela.drop(columns=["player_id"]),
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "Jogador": st.column_config.ButtonColumn(
+                "Jogador",
+                type="tertiary",
+                on_click=_clique_top_jogador,
+                key="top-jogador-clique",
+            ),
+            "Rounds": st.column_config.NumberColumn(format="%d"),
+            "Rating": st.column_config.NumberColumn(format="%.2f"),
+            "ACS": st.column_config.NumberColumn(format="%.1f"),
+            "K/D": st.column_config.NumberColumn(format="%.2f"),
+        },
+    )
+    st.caption("Clique no nome do jogador para abrir a ficha.")
+    if not tabela["player_id"].str.isdigit().all():
+        st.caption(
+            "Jogadores sem identificador não abrem a ficha; use a busca por nome."
+        )
+
+
+def _renderizar_busca_jogadores() -> None:
+    st.subheader("Buscar por nome")
+    st.caption("Encontre qualquer jogador do VLR.gg, com ou sem equipe.")
+    with st.form("form-busca-jogador"):
+        termo = st.text_input("Nome ou apelido", key="global-busca-termo")
+        enviar = st.form_submit_button("Buscar jogadores")
+    if enviar:
+        nome = termo.strip()
+        if len(nome) < 2:
+            st.warning("Digite pelo menos duas letras.")
+        else:
+            try:
+                with st.spinner("Buscando jogadores..."):
+                    resultados = buscar_jogadores(API_BASE_URL, nome)
+            except (requests.RequestException, ValueError) as erro:
+                st.error(f"Não foi possível buscar jogadores: {erro}")
+            else:
+                st.session_state["global-busca-resultados"] = resultados
+                st.session_state["global-busca-consulta"] = nome
+
+    if "global-busca-resultados" not in st.session_state:
+        return
+    resultados = st.session_state.get("global-busca-resultados") or []
+    consulta = str(st.session_state.get("global-busca-consulta") or "")
+    if not resultados:
+        st.info("Nenhum jogador encontrado com esse nome.")
+        return
+    try:
+        tabela = preparar_tabela_busca_jogadores(resultados)
+    except ValueError as erro:
+        st.error(str(erro))
+        return
+    st.caption(f"{len(tabela)} jogador(es) encontrado(s) para “{consulta}”.")
+    st.session_state["busca-jogador-ids"] = [
+        str(player_id) for player_id in tabela["player_id"]
+    ]
+    st.dataframe(
+        tabela.drop(columns=["player_id"]),
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "Jogador": st.column_config.ButtonColumn(
+                "Jogador",
+                type="tertiary",
+                on_click=_clique_busca_jogador,
+                key="busca-jogador-clique",
+            ),
+            "Foto": st.column_config.ImageColumn("Foto", width="small"),
+        },
+    )
+    st.caption("Clique no nome do jogador para abrir a ficha.")
+
+
+def _renderizar_jogadores_global() -> None:
+    origem = st.session_state.get("ficha-jogador-origem")
+    player_id = st.session_state.get("ficha-jogador-id")
+    if player_id and origem in {"global-top", "global-busca"}:
+        _renderizar_ficha_jogador(str(player_id), str(origem))
+        return
+
+    st.header("Jogadores")
+    st.caption("Consulta global ao VLR.gg, sem precisar selecionar uma equipe.")
+    with st.sidebar:
+        st.header("Jogadores")
+        st.caption("Top 10 global e busca por nome.")
+        if st.button("Atualizar dados", key="atualizar-jogadores-global"):
+            requisitar_segmentos.clear()
+            buscar_jogadores.clear()
+            st.session_state.pop("global-busca-resultados", None)
+            st.session_state.pop("global-busca-consulta", None)
+            _fechar_ficha_jogador()
+            st.rerun()
+        st.caption(f"API configurada: {API_BASE_URL}")
+    _renderizar_top_jogadores()
+    st.divider()
+    _renderizar_busca_jogadores()
+
+
 def _renderizar_estatisticas(team_id: str) -> None:
     st.header("Estatísticas")
     st.subheader("Estatísticas oficiais por mapa · VLR.gg")
@@ -797,6 +1917,7 @@ def _renderizar_estatisticas(team_id: str) -> None:
         colunas[2].metric("Vitórias / derrotas", f"{total_vitorias} / {total_derrotas}")
         colunas[3].metric("Aproveitamento", f"{aproveitamento:.1f}%")
         st.dataframe(estatisticas, use_container_width=True, hide_index=True)
+
 
 def _renderizar_scrims() -> None:
     st.header("Scrims")
@@ -1007,10 +2128,23 @@ def main() -> None:
     )
     st.title("SIGE · Análise de equipe")
     st.caption("Dados consultados na API vlrggapi a partir do VLR.gg.")
+    modo = st.radio(
+        "Navegação principal",
+        ["Equipes", "Jogadores"],
+        horizontal=True,
+        label_visibility="collapsed",
+        key="modo-navegacao",
+        on_change=_trocar_modo_navegacao,
+    )
+    if modo == "Jogadores":
+        _renderizar_jogadores_global()
+        return
+
     secao = st.radio(
         "Seção do SIGE",
         [
             "Visão geral",
+            "Elenco",
             "Estatísticas",
             "Partidas",
             "Scrims",
@@ -1082,6 +2216,7 @@ def main() -> None:
         if st.button("Atualizar dados"):
             requisitar_segmentos.clear()
             buscar_equipes.clear()
+            st.session_state.pop("jogadores-registrados", None)
             st.rerun()
 
     if not team_id:
@@ -1096,6 +2231,8 @@ def main() -> None:
         st.caption(f"API consultada: {API_BASE_URL}")
         return
 
+    _registrar_jogadores(equipe, team_id)
+
     logo = link_http_valido(equipe.get("logo"))
     cabecalho, identidade = st.columns([1, 8])
     if logo:
@@ -1108,6 +2245,9 @@ def main() -> None:
 
     if secao == "Visão geral":
         _renderizar_visao_geral(team_id, equipe)
+        return
+    if secao == "Elenco":
+        _renderizar_jogadores(team_id, equipe)
         return
     if secao == "Estatísticas":
         _renderizar_estatisticas(team_id)

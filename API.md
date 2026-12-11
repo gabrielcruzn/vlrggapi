@@ -140,7 +140,8 @@ GET /v2/stats?region=americas&timespan=30
     "status": 200,
     "segments": [
       {
-        "player": "player_name", "org": "ORG",
+        "player_id": "42222", "player": "player_name", "org": "ORG", "country": "br",
+        "agents": ["jett", "omen"],
         "rating": "1.18", "average_combat_score": "235.2",
         "kill_deaths": "1.19", "kill_assists_survived_traded": "72%",
         "average_damage_per_round": "158.4", "kills_per_round": "0.81",
@@ -1498,8 +1499,10 @@ Bare health object without an envelope.
     "status": 200,
     "segments": [
       {
+        "player_id": "42222",
         "player": "corey",
         "org": "TTR",
+        "country": "us",
         "rating": "1.18",
         "average_combat_score": "235.2",
         "kill_deaths": "1.19",

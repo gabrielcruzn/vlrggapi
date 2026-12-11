@@ -13,7 +13,12 @@ from utils.error_handling import (
     validate_stats_region,
     validate_timespan,
 )
-from utils.html_parsers import extract_text_content, parse_html
+from utils.html_parsers import (
+    extract_region_from_flag,
+    extract_text_content,
+    parse_href_id_slug,
+    parse_html,
+)
 from utils.http_client import fetch_with_retries, get_http_client
 
 logger = logging.getLogger(__name__)
@@ -114,6 +119,15 @@ def _parse_stats_row(item, col_map: dict | None = None) -> dict:
     player_cell = item.css_first("td.mod-player")
 
     player_name = extract_text_content(player_cell.css_first(".text-of")) if player_cell else ""
+    player_id = ""
+    country = ""
+    if player_cell:
+        # The player cell links to /player/<id>/<slug>; the ID is the only reliable
+        # way to open a profile (aliases are not unique across VLR.GG players).
+        anchor = player_cell.css_first("a")
+        if anchor:
+            player_id, _ = parse_href_id_slug(anchor.attributes.get("href", ""))
+        country = extract_region_from_flag(player_cell.css_first("i.flag"))
     org_cell = None
     if player_cell:
         org_cell = (
@@ -131,7 +145,13 @@ def _parse_stats_row(item, col_map: dict | None = None) -> dict:
             continue
         agents.append(src.split("/")[-1].split(".")[0])
 
-    row = {"player": player_name, "org": org, "agents": agents}
+    row = {
+        "player_id": player_id,
+        "player": player_name,
+        "org": org,
+        "country": country,
+        "agents": agents,
+    }
     if col_map is not None:
         for data_col, out_key in _STATS_FIELD_MAP.items():
             row[out_key] = _cell_text(cells, col_map.get(data_col))
