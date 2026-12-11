@@ -1,4 +1,4 @@
-"""Interface Streamlit para consultar o histórico de partidas de uma equipe."""
+"""Interface Streamlit para analisar equipes e consultar partidas."""
 
 from __future__ import annotations
 
@@ -181,6 +181,27 @@ def preparar_estatisticas_mapa(segmentos: list[dict]) -> pd.DataFrame:
             + ", ".join(faltantes)
         )
     return dados.loc[:, list(colunas_api)].rename(columns=colunas_tela)
+
+
+def preparar_tabela_elenco(elenco: object) -> pd.DataFrame:
+    """Prepara os campos reais do elenco para exibição na visão geral."""
+    colunas = ["Jogador", "Nome real", "Função", "País"]
+    if not isinstance(elenco, list):
+        raise ValueError("O perfil da equipe não contém uma lista de elenco válida.")
+    if any(not isinstance(membro, dict) for membro in elenco):
+        raise ValueError("O perfil da equipe contém um integrante inválido.")
+    return pd.DataFrame(
+        [
+            {
+                "Jogador": membro.get("alias") or "Nome não informado",
+                "Nome real": membro.get("real_name") or "",
+                "Função": membro.get("role") or "Função não informada",
+                "País": membro.get("country") or "País não informado",
+            }
+            for membro in elenco
+        ],
+        columns=colunas,
+    )
 
 
 def extrair_ids_origem(valor: object) -> list[str]:
@@ -434,6 +455,82 @@ def _renderizar_tabela_resumo(
         )
         st.dataframe(tabela, use_container_width=True, hide_index=True)
         _renderizar_origens(titulo, resumo, scrims, coluna_ids)
+
+
+def _renderizar_visao_geral(team_id: str, equipe: dict) -> None:
+    st.header("Visão geral")
+    rating = equipe.get("rating")
+    rating = rating if isinstance(rating, dict) else {}
+    posicao = str(rating.get("rank") or "").strip()
+    rating_vlr = str(rating.get("rating") or "").strip()
+    registro = str(rating.get("streak") or "").strip()
+    premiacoes = str(equipe.get("total_winnings") or "").strip()
+
+    metricas = st.columns(4)
+    metricas[0].metric("Posição no VLR.gg", f"#{posicao}" if posicao else "—")
+    metricas[1].metric("Rating VLR", rating_vlr or "—")
+    metricas[2].metric("Registro V / D", registro or "—")
+    metricas[3].metric("Premiações", premiacoes or "—")
+
+    elenco_coluna, eventos_coluna = st.columns(2)
+    with elenco_coluna:
+        st.subheader("Elenco e comissão")
+        try:
+            elenco = preparar_tabela_elenco(equipe.get("roster", []))
+        except ValueError as erro:
+            st.error(str(erro))
+        else:
+            if elenco.empty:
+                st.info("A API não retornou integrantes para esta equipe.")
+            else:
+                st.dataframe(elenco, use_container_width=True, hide_index=True)
+
+    with eventos_coluna:
+        st.subheader("Resultados em eventos")
+        eventos = equipe.get("event_placements")
+        if not isinstance(eventos, list):
+            st.error("O perfil da equipe retornou resultados de eventos inválidos.")
+        elif not eventos:
+            st.info("A API não retornou resultados em eventos.")
+        else:
+            for indice, evento in enumerate(eventos[:5]):
+                if not isinstance(evento, dict):
+                    st.error("A API retornou um resultado de evento inválido.")
+                    continue
+                with st.container(border=True):
+                    titulo = escape(str(evento.get("event") or "Evento"))
+                    st.markdown(f"**{titulo}**")
+                    serie = str(evento.get("series") or "").strip()
+                    colocacao = str(evento.get("placement") or "").strip()
+                    detalhes = [serie] if serie else []
+                    if colocacao and colocacao.casefold() not in serie.casefold():
+                        detalhes.append(colocacao)
+                    detalhes.extend(
+                        str(evento[campo]).strip()
+                        for campo in ("date", "prize")
+                        if evento.get(campo)
+                    )
+                    if detalhes:
+                        st.caption(" · ".join(escape(valor) for valor in detalhes))
+                    url = link_http_valido(evento.get("url"))
+                    if url:
+                        st.link_button(
+                            "Abrir evento",
+                            url,
+                            key=f"evento-{indice}-{team_id}",
+                        )
+
+    st.subheader("Partidas recentes")
+    try:
+        partidas = _carregar_partidas(team_id, "Concluídas", 1)
+    except (requests.RequestException, ValueError) as erro:
+        st.error(f"Não foi possível carregar as partidas recentes: {erro}")
+        return
+    if not partidas:
+        st.info("A API não encontrou partidas recentes para esta equipe.")
+        return
+    for indice, partida in enumerate(partidas[:3]):
+        _renderizar_partida(partida, indice, team_id)
 
 
 def _renderizar_estatisticas(team_id: str) -> None:
@@ -693,6 +790,9 @@ def main() -> None:
     pais = equipe.get("country_name") or equipe.get("country") or "País não informado"
     identidade.caption(f"VLR.gg · {pais}")
 
+    if secao == "Visão geral":
+        _renderizar_visao_geral(team_id, equipe)
+        return
     if secao == "Estatísticas":
         _renderizar_estatisticas(team_id)
         return

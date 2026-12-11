@@ -13,6 +13,7 @@ from src.app import (
     obter_nome_equipe,
     obter_placar_mapa,
     preparar_estatisticas_mapa,
+    preparar_tabela_elenco,
 )
 
 
@@ -91,6 +92,43 @@ def test_preparar_estatisticas_mapa_seleciona_campos_reais_da_api():
 def test_preparar_estatisticas_mapa_explicita_campo_ausente():
     with pytest.raises(ValueError, match="win_pct"):
         preparar_estatisticas_mapa([{"map": "Bind"}])
+
+
+def test_preparar_tabela_elenco_usa_campos_reais_e_preserva_funcoes():
+    resultado = preparar_tabela_elenco(
+        [
+            {
+                "alias": "Mazino",
+                "real_name": "Roberto Rivas",
+                "role": "Inactive",
+                "country": "cl",
+            },
+            {"alias": "Happy", "role": "assistant coach", "country": "fr"},
+        ]
+    )
+
+    assert resultado.to_dict("records") == [
+        {
+            "Jogador": "Mazino",
+            "Nome real": "Roberto Rivas",
+            "Função": "Inactive",
+            "País": "cl",
+        },
+        {
+            "Jogador": "Happy",
+            "Nome real": "",
+            "Função": "assistant coach",
+            "País": "fr",
+        },
+    ]
+
+
+def test_preparar_tabela_elenco_trata_lista_vazia_e_rejeita_formato_invalido():
+    assert preparar_tabela_elenco([]).empty
+    with pytest.raises(ValueError, match="lista de elenco"):
+        preparar_tabela_elenco(None)
+    with pytest.raises(ValueError, match="integrante inválido"):
+        preparar_tabela_elenco([None])
 
 
 def test_extrair_ids_origem_lê_json_persistido():
