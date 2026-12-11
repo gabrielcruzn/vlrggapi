@@ -333,10 +333,28 @@ def _parse_team_match_item(item) -> dict | None:
     pad_to_length(teams, 2, lambda: {"name": "", "tag": "", "logo": ""})
 
     event_elem = item.css_first(".m-item-event")
-    event_lines = [
-        ln.strip() for ln in (_text(event_elem)).split("\n") if ln.strip()
-    ]
-    event = event_lines[-1] if event_lines else ""
+    event_title = ""
+    stage_lines = []
+    child = event_elem.child if event_elem else None
+    while child:
+        text = " ".join(_text(child).split()).replace("⋅", "·")
+        if text:
+            if child.tag != "-text" and not event_title:
+                event_title = text
+            else:
+                stage_lines.append(text.strip(" ·"))
+        child = child.next
+    if event_title:
+        event = event_title
+    else:
+        event_lines = [
+            line.strip(" ·")
+            for line in (_text(event_elem)).split("\n")
+            if line.strip(" ·")
+        ]
+        event = event_lines[0] if event_lines else ""
+        stage_lines = event_lines[1:]
+    event_stage = " · ".join(stage_lines)
 
     date_elem = item.css_first(".m-item-date")
     raw = _text(date_elem) if date_elem else ""
@@ -348,6 +366,7 @@ def _parse_team_match_item(item) -> dict | None:
         "match_id": match_id,
         "url": match_url,
         "event": event,
+        "event_stage": event_stage,
         "date": date,
         "time": time,
         "team1": teams[0],

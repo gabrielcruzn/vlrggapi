@@ -1,0 +1,21 @@
+services:
+  vlrggapi:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    ports:
+      - "127.0.0.1:3001:3001"
+    restart: unless-stopped
+
+  sige:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "127.0.0.1:8501:8501"
+    environment:
+      VLRGGAPI_BASE_URL: http://vlrggapi:3001
+    depends_on:
+      vlrggapi:
+        condition: service_healthy
+    restart: unless-stopped

@@ -10,34 +10,57 @@ alterados.
 - Git
 - A API `vlrggapi` clonada ao lado desta pasta e iniciada localmente
 
-## Preparar os ambientes (PowerShell)
+## Executar localmente (PowerShell)
 
-Na pasta que contém `vlrggapi\` e `projeto-sige\`:
+Inicie a API `vlrggapi` em um terminal separado, a partir da raiz do repositório:
 
 ```powershell
-cd .\vlrggapi
-py -3 -m venv .venv
+cd C:\caminho\para\vlrggapi
 .\.venv\Scripts\Activate.ps1
-python -m pip install httpx==0.28.1 cachetools==7.2.8 uvicorn==0.54.0 fastapi==0.162.4 selectolax==1.0.2 tzdata
 python main.py
 ```
 
 A API fica em `http://127.0.0.1:3001`; a documentação interativa fica em
-`http://127.0.0.1:3001/`. O código da API declara Python 3.11 ou superior. Para
-usar outra porta, defina a variável `PORT` antes de iniciar a API.
+`http://127.0.0.1:3001/`.
 
-Em outro terminal PowerShell, na pasta do projeto:
+No terminal do SIGE, crie o ambiente Python 3.11 e instale as dependências:
 
 ```powershell
-cd .\projeto-sige
-py -3 -m venv .venv
+cd C:\caminho\para\vlrggapi\projeto-sige
+py -3.11 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
 ```
 
+Com a API em execução, inicie o painel:
+
+```powershell
+python -m streamlit run src\app.py
+```
+
+O painel abre em `http://localhost:8501`. Busque pelo nome da equipe na barra
+lateral e selecione a equipe correta nos resultados do VLR.gg.
+
+## Executar SIGE e API com Docker
+
+Instale e inicie o Docker Desktop. Na raiz `projeto-sige`, rode:
+
+```powershell
+docker compose up --build
+```
+
+Abra `http://localhost:8501` e busque o nome da equipe. O Compose inicia a API e
+o painel; dentro da rede Docker, o SIGE consulta a API pelo serviço
+`vlrggapi:3001`. Para encerrar, use `Ctrl+C` e depois:
+
+```powershell
+docker compose down
+```
+
 ## Coletar dados
 
-Com a API em execução e o ambiente virtual do projeto ativado, rode:
+Com a API em execução e o ambiente virtual do SIGE ativado, a coleta bruta
+continua disponível por:
 
 ```powershell
 python src\ingest.py

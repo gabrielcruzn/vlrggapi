@@ -7,7 +7,11 @@ from api.scrapers.teams import (
     vlr_team_stats,
     vlr_team_transactions,
 )
-from api.scrapers.teams.parsers import _extract_prize_from_text, _parse_single_roster_item
+from api.scrapers.teams.parsers import (
+    _extract_prize_from_text,
+    _parse_single_roster_item,
+    _parse_team_match_item,
+)
 from utils.cache_manager import cache_manager
 from utils.html_parsers import parse_html
 
@@ -24,6 +28,27 @@ ROSTER_ITEM_HTML = """
 </div>
 """
 
+TEAM_MATCH_ITEM_HTML = """
+<a href="/754737/loud-vs-team-vitality-valorant-champions-2026-gf"
+   class="wf-card fc-flex m-item">
+  <div class="m-item-event">
+    <div style="font-weight: 700">Champions 2026</div>
+    Playoffs &sdot;
+    GF
+  </div>
+  <div class="m-item-team">
+    <span class="m-item-team-name">LOUD</span>
+    <span class="m-item-team-tag">LOUD</span>
+  </div>
+  <div class="m-item-result mod-win">3 : 1</div>
+  <div class="m-item-team mod-right">
+    <span class="m-item-team-name">Team Vitality</span>
+    <span class="m-item-team-tag">VIT</span>
+  </div>
+  <div class="m-item-date"><div>2026/10/18</div>3:00 am</div>
+</a>
+"""
+
 
 def test_roster_role_survives_an_alias_embedded_in_the_real_name():
     """Stripping every occurrence of the alias leaves fragments that look like a role."""
@@ -34,6 +59,16 @@ def test_roster_role_survives_an_alias_embedded_in_the_real_name():
     assert player["alias"] == "Thuy"
     assert player["real_name"] == "Ngoc-Thuy Duong"
     assert player["role"] == "Coach"
+
+
+def test_team_match_preserves_tournament_stage_and_opponent():
+    item = parse_html(TEAM_MATCH_ITEM_HTML).css_first("a.m-item")
+
+    match = _parse_team_match_item(item)
+
+    assert match["event"] == "Champions 2026"
+    assert match["event_stage"] == "Playoffs · GF"
+    assert match["team2"]["name"] == "Team Vitality"
 
 
 class FakeResponse:
