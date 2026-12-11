@@ -69,11 +69,12 @@ oficial não usa nem mistura dados do CSV de scrims.
 
 ## Cadastro de scrims
 
-O formulário de scrims permanece na tela Estatísticas. Os agentes aliados e
-adversários podem ser selecionados visualmente por retratos carregados do
-catálogo Valorant-API. O CSV mantém `agentes` para os aliados e adiciona
-`agentes_adversarios` para a composição inimiga. Os indicadores locais de
-scrims continuam usando apenas `agentes` aliados.
+O cadastro e os indicadores ficam na seção **Scrims**, independente da busca
+por uma equipe. Os agentes aliados e adversários podem ser selecionados
+visualmente por retratos carregados do catálogo Valorant-API. O CSV mantém
+`agentes` para os aliados e adiciona `agentes_adversarios` para a composição
+inimiga. Os indicadores locais de scrims continuam usando apenas `agentes`
+aliados.
 
 Para iniciar a planilha local de scrims, copie os modelos e preencha os
 registros:
@@ -83,9 +84,9 @@ Copy-Item data\raw\scrims.example.csv data\raw\scrims.csv
 Copy-Item data\raw\apelidos_equipes.example.csv data\raw\apelidos_equipes.csv
 ```
 
-Na tela **Estatísticas**, use **Atualizar indicadores de scrims** após alterar
-os CSVs. O resumo é salvo em `data/processed/sige.sqlite`; o Compose monta a
-pasta `data` para manter os CSVs e o banco entre reinicializações.
+Na seção **Scrims**, use **Atualizar indicadores de scrims** após alterar os
+CSVs. O resumo é salvo em `data/processed/sige.sqlite`; o Compose monta a pasta
+`data` para manter os CSVs e o banco entre reinicializações.
 
 ## Coletar dados
 

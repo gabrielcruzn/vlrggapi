@@ -1,4 +1,4 @@
-"""Interface Streamlit para analisar equipes e consultar partidas."""
+"""Interface Streamlit para analisar equipes, partidas e scrims."""
 
 from __future__ import annotations
 
@@ -798,16 +798,15 @@ def _renderizar_estatisticas(team_id: str) -> None:
         colunas[3].metric("Aproveitamento", f"{aproveitamento:.1f}%")
         st.dataframe(estatisticas, use_container_width=True, hide_index=True)
 
-    st.divider()
+def _renderizar_scrims() -> None:
+    st.header("Scrims")
+    st.caption("Cadastre treinos e consulte os indicadores sem precisar selecionar uma equipe.")
     st.subheader("Cadastrar scrim")
     st.caption(
         "Registre aqui o resultado do treino por mapa. O SIGE salva os dados em "
         "data/raw/scrims.csv e atualiza os indicadores locais."
     )
     mapas_disponiveis = ["Ascent", "Bind", "Breeze", "Fracture", "Haven", "Icebox", "Lotus", "Pearl", "Split", "Sunset", "Abyss"]
-    if not estatisticas.empty and "Mapa" in estatisticas.columns:
-        mapas_api = estatisticas["Mapa"].dropna().astype(str).tolist()
-        mapas_disponiveis = list(dict.fromkeys(mapas_api + mapas_disponiveis))
     try:
         catalogo_agentes = carregar_agentes_valorant()
     except (requests.RequestException, ValueError, KeyError) as erro:
@@ -1009,12 +1008,23 @@ def main() -> None:
     st.title("SIGE · Análise de equipe")
     st.caption("Dados consultados na API vlrggapi a partir do VLR.gg.")
     secao = st.radio(
-        "Seção da equipe",
-        ["Visão geral", "Estatísticas", "Partidas", "Notícias", "Transferências"],
+        "Seção do SIGE",
+        [
+            "Visão geral",
+            "Estatísticas",
+            "Partidas",
+            "Scrims",
+            "Notícias",
+            "Transferências",
+        ],
         horizontal=True,
         label_visibility="collapsed",
         key="secao-equipe",
     )
+
+    if secao == "Scrims":
+        _renderizar_scrims()
+        return
 
     with st.sidebar:
         st.header("Equipe")

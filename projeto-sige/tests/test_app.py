@@ -1,4 +1,5 @@
 import sqlite3
+from pathlib import Path
 
 import pandas as pd
 import pytest
@@ -15,6 +16,7 @@ from src.app import (
     preparar_estatisticas_mapa,
     preparar_tabela_elenco,
 )
+from streamlit.testing.v1 import AppTest
 
 
 def test_extrair_segmentos_valida_envelope_v2():
@@ -173,3 +175,27 @@ def test_links_de_partida_e_vod_so_aceitam_http():
     assert link_http_valido("https://www.vlr.gg/123") == "https://www.vlr.gg/123"
     assert link_http_valido("javascript:alert(1)") is None
     assert link_http_valido(None) is None
+
+
+def test_tela_scrims_abre_sem_buscar_equipe(monkeypatch):
+    class RespostaAgentes:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"data": []}
+
+    monkeypatch.setattr(
+        "requests.get",
+        lambda *args, **kwargs: RespostaAgentes(),
+    )
+    caminho_app = Path(__file__).resolve().parents[1] / "src" / "app.py"
+    app = AppTest.from_file(str(caminho_app)).run()
+
+    app.radio(key="secao-equipe").set_value("Scrims").run()
+
+    assert not app.exception
+    assert any("Cadastrar scrim" in item.value for item in app.subheader)
+    assert not any(
+        item.label == "Nome da equipe no VLR.gg" for item in app.text_input
+    )
